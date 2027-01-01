@@ -172,6 +172,43 @@ impl Tensor {
         self.pick_stored(&index)
     }
 
+    /// The entries `at..at + len` of the first axis in the type of the tensor, also if it is quantized, while
+    /// [`Tensor::narrow`] opens all of it in `F32`: for files with the matrices of several layers or experts in one
+    /// tensor. On the CPU a part of a mapped file stays in the file, without a copy.
+    ///
+    /// Panics if the range does not fit, or if the tensor is quantized and has a single axis.
+    pub fn narrow_stored(&self, at: usize, len: usize) -> Tensor {
+        let mut shape = self.shape().to_vec();
+        assert!(
+            !shape.is_empty() && at <= shape[0] && len <= shape[0] - at,
+            "entries {at}+{len} of {shape:?}"
+        );
+        let dtype = self.dtype();
+        assert!(!dtype.is_quantized() || shape.len() > 1, "a block of {shape:?} cannot be cut");
+        shape[0] = len;
+        let values: usize = shape[1..].iter().product();
+        // Those of less than a byte may start in the middle of one.
+        let apart = dtype.bits().is_some_and(|bits| !(values * bits).is_multiple_of(8));
+        if self.0.requires_grad || apart {
+            return self.narrow(0, at, len);
+        }
+        if values * len == 0 {
+            return Tensor::from_bytes(&[], &shape, dtype, self.device());
+        }
+        let each = dtype.bytes(values);
+        #[cfg(feature = "std")]
+        if let Some((map, place)) = self.mapped() {
+            let made = Tensor::from_mapped(map, place.start + at * each, len * each, &shape, dtype, self.device());
+            return made.expect("the CPU copies what it cannot share");
+        }
+        if each.is_multiple_of(4) {
+            let words = each / 4;
+            let view = View { offset: at * words, sizes: vec![len * words], strides: vec![1] };
+            return Tensor::typed_leaf(self.device(), self.device().0.gather(&self.0.buf, &view), shape, dtype, false);
+        }
+        Tensor::from_bytes(&self.to_bytes()[at * each..][..len * each], &shape, dtype, self.device())
+    }
+
     fn pick_stored(&self, idx: &Index) -> Tensor {
         // Rows made of whole words are copied as they are stored, so that looking up a few does not
         // widen the whole table.
