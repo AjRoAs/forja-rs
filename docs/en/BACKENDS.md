@@ -35,8 +35,8 @@ Measured on 28 and 29-12-2026 on Windows 11, with an RTX 5070 Laptop (driver 617
 | Device | Pass | Fail | What fails |
 |---|---|---|---|
 | `cpu` | 763 | 0 | |
-| `gpu:0`, Radeon through Vulkan | 763 | 0 | |
-| `gpu:1`, RTX through Vulkan | 763 | 0 | |
+| `gpu:1`, Radeon through Vulkan | 763 | 0 | |
+| `gpu:0`, RTX through Vulkan | 763 | 0 | |
 | `opencl:0`, RTX | 763 | 0 | |
 | `opencl:1`, Radeon | 763 | 0 | |
 | `cuda:0` | 751 | 12 | `fusion` without NVRTC; with it, it passes entirely |
@@ -47,10 +47,11 @@ Measured on 28 and 29-12-2026 on Windows 11, with an RTX 5070 Laptop (driver 617
 - **`a_short_kernel_takes_some_time`** on CUDA: it compares times of about 6 µs, and it failed with other programs on the card.
 
 - **OpenCL numbers:** forja-rs sorts the cards by their PCI address. Windows gives the drivers in a different order if the program has opened Vulkan before, and until 29-12-2026 `opencl:0` could be one card in `Device::list` and another in `Device::open`. Two more devices appear at the end, the same cards through Direct3D 12: do not use them, operations fail there.
+- **`gpu:N` numbers:** the cards through Vulkan come first and then those through DX12, also by PCI address, and last those that do not tell it, like the Radeon through Vulkan. Until 1-1-2027 they followed the order of Windows, which changes if the program has opened CUDA or OpenCL before: `gpu:0` was the Radeon in one process and the RTX in another, and training gave other weights. On this machine the numbers have swapped, and the tables already have the new ones.
 - **OpenCL on the Radeon:** the driver compiles kernels that ask for more than its 32 KiB per group and fails when launching them (`error -5`). A new kernel must look at `Backend::group_memory`.
 - **CUDA without NVRTC:** the driver does not include it. Everything works, but operations are not fused and TF32 in 3x3 convolutions uses the `f32` kernels. To have it, the folder with `nvrtc64_*.dll` and `nvrtc-builtins64_*.dll` must be in the `PATH`; `FORJA_NVRTC_LIB` alone is not enough, because the first one looks for the second.
 - **HIP:** AMD's driver includes `amdhip64_7.dll`, but not HIPRTC, which compiles the kernels and comes in the HIP SDK. Without it, `hip:0` shows up as detected and is not chosen. With it, it has not been tested.
-- **DX12:** passes on both cards, `gpu:2` (Radeon) and `gpu:3` (RTX): 795 tests on each, without `coral`, `webgl` or `xdna_bursts`. forja-rs [compiles its kernels without wgpu](#compiling-for-dx12-without-the-wgpu-compiler). Its speed has not been measured, and `burn-forja` has not been run ([what is left](PENDIENTE.md#testing-on-hardware-we-do-not-have)).
+- **DX12:** passes on both cards, `gpu:3` (Radeon) and `gpu:2` (RTX): 795 tests on each, without `coral`, `webgl` or `xdna_bursts`. forja-rs [compiles its kernels without wgpu](#compiling-for-dx12-without-the-wgpu-compiler). Its speed has not been measured, and `burn-forja` has not been run ([what is left](PENDIENTE.md#testing-on-hardware-we-do-not-have)).
 
 AMD's Vulkan compiler for Windows takes three liberties that Mesa does not take. forja-rs avoids them in `gpu/direct.rs`, only with that driver:
 

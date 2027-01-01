@@ -382,6 +382,40 @@ fn reads_have_a_form_that_returns_an_error() {
     }
 }
 
+/// What the next test runs in a process of its own: a device opens, and then the cards are listed.
+#[cfg(feature = "gpu")]
+#[test]
+fn child_of_the_order_test() {
+    let Ok(first) = std::env::var("FORJA_ORDER_CHILD") else {
+        return;
+    };
+    Device::open(&first).unwrap();
+    for d in Device::list().iter().filter(|d| d.id.starts_with("gpu:")) {
+        println!("card {} {} {:?}", d.id, d.name, d.pci);
+    }
+}
+
+/// Windows gives the cards of Vulkan in another order once CUDA or OpenCL is loaded.
+#[cfg(feature = "gpu")]
+#[test]
+fn an_id_is_the_same_card_whatever_opened_before() {
+    let _alone = alone();
+    let cards = |first: &str| -> Vec<String> {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args(["child_of_the_order_test", "--exact", "--nocapture"]);
+        let out = child.env("FORJA_ORDER_CHILD", first).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{first}: {} {said}", out.status);
+        let text = String::from_utf8_lossy(&out.stdout);
+        // The first line comes after what the test harness says.
+        text.lines().filter_map(|l| l.find("card gpu:").map(|at| l[at..].to_string())).collect()
+    };
+    let alone = cards("cpu");
+    for (id, _) in devices() {
+        assert_eq!(cards(&id), alone, "after {id}");
+    }
+}
+
 #[test]
 fn one_card_is_listed_once() {
     let all = Device::list();
