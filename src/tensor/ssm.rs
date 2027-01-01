@@ -1,5 +1,5 @@
 //! State-space and linear-recurrence scans composed from differentiable tensor operations:
-//! Mamba's [`Tensor::selective_scan`] and RWKV's [`Tensor::wkv`] and [`Tensor::wkv7`].
+//! Mamba's [`Tensor::selective_scan`] and [`Tensor::mamba2_scan`], and RWKV's [`Tensor::wkv`] and [`Tensor::wkv7`].
 
 use super::sequence::plain;
 use super::*;
@@ -182,6 +182,82 @@ impl Tensor {
             y = &y * &z.silu();
         }
         (y, last)
+    }
+
+    /// The scan of Mamba-2 (Dao & Gu 2024), whose state decays at one rate for each head.
+    ///
+    /// For each step `t = 0..time`, in each head, with the `b` and `c` of its group:
+    /// - `h[t] = exp(delta[t] * a) * h[t - 1] + delta[t] * u[t]^T b[t]`
+    /// - `y[t] = h[t] c[t]`
+    ///
+    /// Shapes: `u` `[batch, time, heads, head_dim]`, `delta` `[batch, time, heads]`, `a` `[heads]`, `b` and `c`
+    /// `[batch, time, groups, state]`, whose groups divide the heads, and optional initial `state`
+    /// `[batch, heads, head_dim, state]`.
+    ///
+    /// Returns `(y, last_state)` with the shapes of `u` and of `state`.
+    ///
+    /// It computes `chunk` positions at once with products of matrices, in memory that grows with its square. That does
+    /// not change the result.
+    pub fn mamba2_scan(
+        u: &Tensor,
+        delta: &Tensor,
+        a: &Tensor,
+        b: &Tensor,
+        c: &Tensor,
+        state: Option<&Tensor>,
+        chunk: usize,
+    ) -> (Tensor, Tensor) {
+        let &[batch, time, heads, head_dim] = u.shape() else {
+            panic!("mamba2_scan expects u [batch, time, heads, head_dim], got {:?}", u.shape());
+        };
+        let &[_, _, groups, size] = b.shape() else {
+            panic!("mamba2_scan expects b [batch, time, groups, state], got {:?}", b.shape());
+        };
+        assert!(chunk > 0, "chunks of no positions");
+        assert!(groups > 0 && heads.is_multiple_of(groups), "{heads} heads in {groups} groups");
+        assert_eq!(b.shape(), [batch, time, groups, size], "b {:?} for u {:?}", b.shape(), u.shape());
+        assert_eq!(c.shape(), b.shape(), "c {:?} for b {:?}", c.shape(), b.shape());
+        assert_eq!(delta.shape(), [batch, time, heads], "delta {:?} for u {:?}", delta.shape(), u.shape());
+        assert_eq!(a.shape(), [heads], "a {:?} for {heads} heads", a.shape());
+        let kept = [batch, heads, head_dim, size];
+        if let Some(h) = state {
+            assert_eq!(h.shape(), kept, "state {:?} for u {:?} and b {:?}", h.shape(), u.shape(), b.shape());
+        }
+        if u.is_empty() {
+            let none = || Tensor::zeros(&kept, u.device()).to_dtype(u.dtype());
+            return (u.clone(), state.map_or_else(none, Tensor::clone));
+        }
+        let each = heads / groups;
+        // `[batch, groups, heads of the group or 1, time, ..]`.
+        let split = |t: &Tensor, heads: usize, last: usize| {
+            t.reshape(&[batch, time, groups, heads, last]).permute(&[0, 2, 3, 1, 4])
+        };
+        let (b, c) = (split(b, 1, size), split(c, 1, size));
+        let delta = split(delta, each, 1);
+        let decay = &a.reshape(&[1, groups, each, 1, 1]) * &delta;
+        let source = &split(u, each, head_dim) * &delta;
+
+        let mut h = state.map(|h| h.reshape(&[batch, groups, each, head_dim, size]));
+        let mut ys = Vec::new();
+        for at in (0..time).step_by(chunk) {
+            let n = chunk.min(time - at);
+            let [decay, source, b, c] = [&decay, &source, &b, &c].map(|t| t.narrow(3, at, n));
+            // At `[t, s]`, the sum of the decays from `s + 1` to `t`. Differences of a running sum would lose digits.
+            let passed = decay.expand(&[batch, groups, each, n, n]).tril(-1).cumsum(-2, false, false);
+            let weights = &passed.exp().tril(0) * &c.matmul(&b.transpose(-1, -2));
+            let mut y = weights.matmul(&source);
+            let kept = passed.narrow(3, n - 1, 1).transpose(-1, -2).exp();
+            let mut last = source.transpose(-1, -2).matmul(&(&kept * &b));
+            if let Some(h) = &h {
+                let since = (&passed.narrow(4, 0, 1) + &decay.narrow(3, 0, 1)).exp();
+                y = &y + &(&since * &c.matmul(&h.transpose(-1, -2)));
+                last = &last + &(&since.narrow(3, n - 1, 1) * h);
+            }
+            h = Some(last);
+            ys.push(y);
+        }
+        let y = Tensor::cat(&ys.iter().collect::<Vec<_>>(), 3).permute(&[0, 3, 1, 2, 4]);
+        (y.reshape(u.shape()), h.expect("some positions").reshape(&kept))
     }
 
     /// Multi-head linear state recurrence of RWKV-v5/v6 (Eagle / Finch).
