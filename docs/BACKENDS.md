@@ -1018,6 +1018,8 @@ let s = Session::split(&g, &Devices::parse("20@cuda:0+cpu")?)?; // s.parts() dic
 
 **Redes distintas a la vez: `Setup::part` y `parallel::stage`.** `stage` ejecuta cada red en su hilo y pasa los resultados en orden: mientras la segunda trabaja con un elemento, la primera prepara el siguiente. Con un solo elemento no hay nada que solapar. Una red que no se puede cortar pide `Setup::whole`, que rechaza `cuda:0+cpu`.
 
+**Una tabla que se queda en la CPU: `Blocks::host`.** Los pesos de antes de los bloques de los que cada paso usa unas filas, como los embeddings por capa de Gemma 4. No cuentan en la memoria de ningún dispositivo, y el programa los lee con `Weights::tensor_on`.
+
 **Una parte de cada bloque en la CPU: `Blocks::apart`.** Los pesos que señala (en un modelo de expertos, los expertos) calculan en la CPU, desde su archivo, y el resto del bloque sigue en la GPU. Se dice en cuántos bloques, los primeros. Con `None` y `cuda:0+cpu` salen los justos para que lo demás quepa en la GPU, y si ni así cabe, van también bloques enteros a la CPU. Con `auto` hay que decir el número. Probado con Vulkan por software (llvmpipe): los resultados son los mismos, pero la velocidad en una GPU de verdad no se ha medido.
 
 **Cuándo compensa.** Para meter un modelo que no cabe, siempre que la alternativa sea la CPU sola. Si cabe en la GPU rápida, cortarlo lo hace más lento: los bloques van uno detrás de otro y manda el dispositivo lento. [Tiempos](COMPARATIVA.md#un-modelo-repartido).

@@ -203,6 +203,7 @@ pub struct Blocks {
     work: usize,
     /// Tensors of the size of each weight, itself included.
     copies: usize,
+    host: Vec<String>,
     /// The weights of a block that can stay on the CPU, by their names inside of it.
     apart: Option<fn(&str) -> bool>,
     /// In how many blocks, the first ones. `None` for as few as possible.
@@ -219,6 +220,7 @@ impl Blocks {
             state: Vec::new(),
             work: 512 << 20,
             copies: 1,
+            host: Vec::new(),
             apart: None,
             apart_blocks: None,
         }
@@ -243,6 +245,12 @@ impl Blocks {
     /// [`Weights::weight_on`] with [`Placement::output`] reads.
     pub fn tied(mut self, name: &str) -> Blocks {
         self.tied = Some(name.into());
+        self
+    }
+    /// Weights used before the blocks that are read to the memory of the host wherever the blocks are, with
+    /// [`Weights::tensor_on`], such as a table of which a step uses a few rows. They take no memory of the devices.
+    pub fn host<S: Into<String>>(mut self, names: impl IntoIterator<Item = S>) -> Blocks {
+        self.host = names.into_iter().map(Into::into).collect();
         self
     }
     /// The bytes of each tensor that a block keeps besides its weights, such as its cache.
@@ -289,7 +297,7 @@ impl Blocks {
             let size = Size::of(weights.bytes(name).unwrap_or(0));
             let tied = self.tied.as_deref() == Some(name);
             let slot = match self.part(name) {
-                Part::Input if tied => continue,
+                Part::Input if tied || self.host.iter().any(|n| n == name) => continue,
                 Part::Input => &mut s.input,
                 Part::Output => &mut s.output,
                 Part::Block(i) => {
@@ -1016,6 +1024,15 @@ mod tests {
         for size in [s.shared[0].size, s.blocks[0], s.blocks[1], s.output] {
             assert_eq!((size.host, size.gpu), (4 * table.host, 4 * table.gpu));
         }
+    }
+
+    #[test]
+    fn weights_of_the_host_take_nothing() {
+        let weights = |name: &str| (name.to_string(), Tensor::zeros(&[1024], &Device::cpu()));
+        let all = ["table", "other", "h.0.w"].map(weights).into();
+        let weights = Weights::from_bytes(crate::io::to_bytes(&all).unwrap()).unwrap();
+        let s = Blocks::new("h.").host(["table"]).sizes(&weights, 0).unwrap();
+        assert_eq!((s.input.host, s.blocks[0].host), (4096, 4096));
     }
 
     #[test]

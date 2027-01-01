@@ -1018,6 +1018,8 @@ let s = Session::split(&g, &Devices::parse("20@cuda:0+cpu")?)?; // s.parts() say
 
 **Different networks at once: `Setup::part` and `parallel::stage`.** `stage` runs each network in its own thread and passes the results in order: while the second works on one item, the first prepares the next. With a single item there is nothing to overlap. A network that cannot be cut asks for `Setup::whole`, which rejects `cuda:0+cpu`.
 
+**A table that stays on the CPU: `Blocks::host`.** The weights used before the blocks of which each step takes a few rows, such as Gemma 4's embeddings of each layer. They do not count in the memory of any device, and the program reads them with `Weights::tensor_on`.
+
 **A part of each block on the CPU: `Blocks::apart`.** The weights that it points at (in a model of experts, the experts) compute on the CPU, from their file, and the rest of the block stays on the GPU. You say in how many blocks, the first ones. With `None` and `cuda:0+cpu`, only as many leave as needed for the rest to fit on the GPU, and if it does not fit even then, whole blocks go to the CPU too. With `auto` the number has to be given. Tested with a software Vulkan (llvmpipe): the results are the same, but the speed on a real GPU has not been measured.
 
 **When it pays.** To fit a model that does not fit, whenever the alternative is the CPU alone. If it fits on the fast GPU, cutting it makes it slower: the blocks run one after another and the slow device sets the pace. [Timings](COMPARATIVA.md#a-split-model).
