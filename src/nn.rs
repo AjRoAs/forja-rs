@@ -27,6 +27,8 @@ mod layers;
 mod lora;
 #[path = "nn/mamba.rs"]
 mod mamba;
+#[path = "nn/mamba2.rs"]
+mod mamba2;
 #[path = "nn/moe.rs"]
 mod moe;
 #[path = "nn/module.rs"]
@@ -65,6 +67,7 @@ pub use lora::*;
 #[cfg(feature = "std")]
 pub(crate) use lora::each_adapter;
 pub use mamba::*;
+pub use mamba2::*;
 pub use moe::*;
 pub use module::*;
 pub use more::*;

@@ -1,8 +1,8 @@
-//! Mamba (`Tensor::selective_scan`, `nn::Mamba`, `nn::MambaCache`) and RWKV (`Tensor::wkv`,
+//! Mamba (`Tensor::selective_scan`, `nn::Mamba`, `nn::Mamba2`, `nn::MambaCache`) and RWKV (`Tensor::wkv`,
 //! `nn::RwkvBlock`, `nn::RwkvCache`) against PyTorch in double precision on the CPU and single
 //! precision on every device. Fixtures come from `scripts/gen_ssm_fixtures.py`.
 
-use forja::nn::{Mamba, MambaCache, MambaConfig, Module, RwkvBlock, RwkvCache, RwkvConfig};
+use forja::nn::{Mamba, Mamba2, Mamba2Config, MambaCache, MambaConfig, Module, RwkvBlock, RwkvCache, RwkvConfig};
 use forja::{DType, Device, Rng, Status, Tensor, Tolerance, io};
 use std::collections::BTreeMap;
 
@@ -226,6 +226,52 @@ fn mamba_block_and_cache_match_pytorch() {
             let part2 = mamba.step(&x.detach().narrow(1, 2, 4), &mut cache2);
             let chunked = Tensor::cat(&[&part1, &part2], 1);
             close("mamba.step_chunked", &chunked, &fx["mamba.y"], tol);
+        }
+    }
+}
+
+#[test]
+fn mamba2_and_cache_match_transformers() {
+    let fx = fixtures();
+    for dev in devices() {
+        let dtypes: &[DType] = if dev == Device::cpu() { &[DType::F64, DType::F32] } else { &[DType::F32] };
+        for (&dtype, (name, groups, bias)) in
+            dtypes.iter().flat_map(|d| [(d, ("mamba2", 1, false)), (d, ("mamba2_groups", 2, true))])
+        {
+            let tol = if dtype == DType::F64 { 1e-11 } else { 5e-6 };
+            let get = |what: &str| cast(&fx[&format!("{name}.{what}")], dtype, &dev);
+            let config = Mamba2Config { state: 3, conv: 3, head_dim: 4, groups, bias, conv_bias: !bias, chunk: 4, ..Mamba2Config::new(8) };
+            let mut mamba = Mamba2::new(&config, &mut Rng::new(0), &dev);
+            let params = mamba.params();
+            let prefix = format!("{name}.");
+            assert_eq!(params.len(), fx.keys().filter(|k| k.starts_with(&prefix) && k.ends_with("grad")).count() - 1);
+            for (key, p) in &params {
+                p.convert(dtype);
+                p.set(&get(key));
+            }
+            let x = get("x").requires_grad();
+            let y = mamba.forward(&x);
+            close(name, &y, &get("y"), tol);
+            let grads = (&y * &get("dy")).sum().backward();
+            close(&format!("{name}.x.grad"), grads.get(&x).unwrap(), &get("x.grad"), tol);
+            for (key, p) in &params {
+                let key = format!("{key}.grad");
+                close(&format!("{name}.{key}"), grads.get(&p.get()).unwrap(), &get(&key), tol);
+            }
+            // The length of the chunks does not change the result, nor does the state between calls.
+            mamba.chunk = 256;
+            close("whole", &mamba.forward(&x), &get("y"), tol);
+            for parts in [&[1; 10][..], &[2, 0, 7, 1]] {
+                let mut cache = MambaCache::new();
+                let mut at = 0;
+                let steps = parts.iter().map(|&n| {
+                    at += n;
+                    mamba.step(&x.detach().narrow(1, at - n, n), &mut cache)
+                });
+                let ys: Vec<Tensor> = steps.collect();
+                close("in parts", &Tensor::cat(&ys.iter().collect::<Vec<_>>(), 1), &get("y"), tol);
+                assert_eq!(cache.ssm_state.unwrap().shape(), [2, 4, 4, 3]);
+            }
         }
     }
 }

@@ -1,7 +1,7 @@
-"""Writes tests/data/ssm.safetensors: Mamba selective scan, Mamba block, RWKV WKV and RWKV block
-computed by PyTorch in double precision, with their gradients, for tests/ssm.rs.
+"""Writes tests/data/ssm.safetensors: Mamba selective scan, Mamba block, RWKV WKV, RWKV block and the Mamba-2 mixer of
+transformers computed by PyTorch in double precision, with their gradients, for tests/ssm.rs.
 
-Usage: python scripts/gen_ssm_fixtures.py   (needs torch and safetensors)
+Usage: python scripts/gen_ssm_fixtures.py   (needs torch, transformers and safetensors)
 """
 from pathlib import Path
 import sys
@@ -9,6 +9,8 @@ import sys
 import torch
 import torch.nn.functional as F
 from safetensors.torch import save_file
+from transformers import Mamba2Config
+from transformers.models.mamba2.modeling_mamba2 import Mamba2Mixer
 
 torch.manual_seed(0)
 torch.set_default_dtype(torch.float64)
@@ -248,6 +250,20 @@ cr = torch.sigmoid(F.linear(lerp(x2, xx2, cm_r), cm_rw))
 rx_out = rx_mid + cr * F.linear(ck, cm_vw)
 
 save_grad_case("rwkv", rp, [rx_out])
+
+# 5. The Mamba-2 mixer of transformers, with one group of heads and with two. It converts to single precision inside,
+# which here means double.
+float32, to_float = torch.float32, torch.Tensor.float
+torch.float32, torch.Tensor.float = torch.float64, torch.Tensor.double
+for name, groups, bias in [("mamba2", 1, False), ("mamba2_groups", 2, True)]:
+    config = Mamba2Config(hidden_size=8, state_size=3, num_heads=4, head_dim=4, n_groups=groups, conv_kernel=3, chunk_size=4,
+                          use_bias=bias, use_conv_bias=not bias, layer_norm_epsilon=eps)
+    mixer = Mamba2Mixer(config, layer_idx=0)
+    for p in mixer.parameters():
+        p.data = single(torch.randn_like(p) * 0.5)
+    mx = r(2, 10, 8).requires_grad_()
+    save_grad_case(name, {"x": mx, **dict(mixer.named_parameters())}, [mixer(mx)])
+torch.float32, torch.Tensor.float = float32, to_float
 
 dest = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).parent.parent / "tests/data/ssm.safetensors"
 save_file(out, str(dest))
