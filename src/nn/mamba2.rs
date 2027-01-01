@@ -94,48 +94,23 @@ impl Mamba2 {
             return Tensor::zeros(&[batch, time, size], x.device()).to_dtype(x.dtype());
         }
         let (inner, heads) = (self.norm.weight.get().len(), self.D.get().len());
-        let (groups, each, head_dim) = (self.groups, heads / self.groups, inner / heads);
+        let (groups, head_dim) = (self.groups, inner / heads);
         let bc = groups * self.state;
         let parts = self.in_proj.forward(x).split_sizes(&[inner, inner + 2 * bc, heads], 2);
         let conv_state = cache.as_deref_mut().map(|c| &mut c.conv_state);
         let mixed = mamba::causal_conv(&self.conv1d, &parts[1].permute(&[0, 2, 1]), conv_state);
         let mixed = mixed.silu().permute(&[0, 2, 1]).split_sizes(&[inner, bc, bc], 2);
-        // `[batch, groups, heads of the group or 1, time, ..]`.
-        let split = |t: &Tensor, heads: usize, last: usize| {
-            t.reshape(&[batch, time, groups, heads, last]).permute(&[0, 2, 3, 1, 4])
-        };
-        let u = split(&mixed[0], each, head_dim);
-        let (b, c) = (split(&mixed[1], 1, self.state), split(&mixed[2], 1, self.state));
-        let delta = split(&(&parts[2] + &self.dt_bias.get()).softplus(), each, 1);
-        let per_head = |p: &Param| p.get().reshape(&[1, groups, each, 1, 1]);
-        let decay = (&per_head(&self.A_log).exp() * &delta).neg();
-        let source = &u * &delta;
-
-        let mut h = cache.as_ref().and_then(|c| c.ssm_state.clone());
-        let mut ys = Vec::new();
-        for at in (0..time).step_by(self.chunk) {
-            let n = self.chunk.min(time - at);
-            let [decay, source, b, c] = [&decay, &source, &b, &c].map(|t| t.narrow(3, at, n));
-            // At `[t, s]`, the sum of the decays from `s + 1` to `t`. Differences of a running sum would lose digits.
-            let passed = decay.expand(&[batch, groups, each, n, n]).tril(-1).cumsum(-2, false, false);
-            let weights = &passed.exp().tril(0) * &c.matmul(&b.transpose(-1, -2));
-            let mut y = weights.matmul(&source);
-            let kept = passed.narrow(3, n - 1, 1).transpose(-1, -2).exp();
-            let mut last = source.transpose(-1, -2).matmul(&(&kept * &b));
-            if let Some(h) = &h {
-                let since = (&passed.narrow(4, 0, 1) + &decay.narrow(3, 0, 1)).exp();
-                let h = h.reshape(&[batch, groups, each, head_dim, self.state]);
-                y = &y + &(&since * &c.matmul(&h.transpose(-1, -2)));
-                last = &last + &(&since.narrow(3, n - 1, 1) * &h);
-            }
-            h = Some(last);
-            ys.push(y);
-        }
+        let u = mixed[0].reshape(&[batch, time, heads, head_dim]);
+        let [b, c] = [1, 2].map(|i| mixed[i].reshape(&[batch, time, groups, self.state]));
+        let delta = (&parts[2] + &self.dt_bias.get()).softplus();
+        let decay = self.A_log.get().exp().neg();
+        let state = cache.as_ref().and_then(|c| c.ssm_state.as_ref());
+        let (y, last) = Tensor::mamba2_scan(&u, &delta, &decay, &b, &c, state, self.chunk);
         if let Some(cache) = cache {
-            cache.ssm_state = h.map(|h| h.detach().reshape(&[batch, heads, head_dim, self.state]));
+            cache.ssm_state = Some(last.detach());
         }
-        let y = &Tensor::cat(&ys.iter().collect::<Vec<_>>(), 3) + &(&u * &per_head(&self.D));
-        let y = &y.permute(&[0, 3, 1, 2, 4]).reshape(&[batch, time, inner]) * &parts[0].silu();
+        let y = &y + &(&u * &self.D.get().unsqueeze(-1));
+        let y = &y.reshape(&[batch, time, inner]) * &parts[0].silu();
         let y = y.reshape(&[batch, time, groups, inner / groups]).rms_normalize(&[-1], self.norm.eps);
         self.out_proj.forward(&(&y.reshape(&[batch, time, inner]) * &self.norm.weight.get()))
     }
