@@ -91,12 +91,31 @@ fn mapped(tensors: &[&Tensor]) -> Vec<Part> {
 #[derive(Debug)]
 pub struct Residents {
     parts: Vec<Vec<Part>>,
-    sizes: Vec<usize>,
     state: Mutex<Uses>,
 }
 
+/// Which parts of a model are used the most, and which of them stay in a place that does not hold all. [`Residents`] has one
+/// for the memory of the host; a program can have another for copies on a GPU, where bringing a part costs.
+///
+/// It only counts: what it says has to be done by who asks. The same calls give the same answers.
+///
+/// ```
+/// use forja::io::Uses;
+/// // Four parts of 10 bytes, and room for two.
+/// let mut uses = Uses::new(vec![10; 4], 20);
+/// uses.add(1, 5);
+/// uses.add(3, 8);
+/// uses.add(2, 4);
+/// // The most used ones come, and another has to be used clearly more to take the place of one.
+/// assert_eq!(uses.change(40, 6.0), (vec![], vec![3, 1]));
+/// uses.add(2, 5);
+/// assert_eq!(uses.change(40, 6.0), (vec![], vec![]));
+/// uses.add(2, 5);
+/// assert_eq!(uses.change(40, 6.0), (vec![1], vec![2]));
+/// ```
 #[derive(Debug)]
-struct Uses {
+pub struct Uses {
+    sizes: Vec<usize>,
     /// How much each part has been used, the last times more.
     score: Vec<f64>,
     /// What the next use adds.
@@ -117,18 +136,18 @@ impl Residents {
             return None;
         }
         parts.iter().flatten().for_each(|p| p.map.exactly(p.at.clone()));
-        let state = Uses { score: vec![0.0; sizes.len()], next: 1.0, stays: vec![false; sizes.len()], held: 0, room };
-        Some(Residents { parts, sizes, state: Mutex::new(state) })
+        Some(Residents { parts, state: Mutex::new(Uses::new(sizes, room)) })
     }
 
     /// The bytes of a part in the file.
     pub fn bytes(&self, part: usize) -> usize {
-        self.sizes[part]
+        self.state().sizes[part]
     }
 
     /// The bytes that may stay, and those of all the parts.
     pub fn room(&self) -> (usize, usize) {
-        (self.state().room, self.sizes.iter().sum())
+        let state = self.state();
+        (state.room, state.sizes.iter().sum())
     }
 
     fn state(&self) -> MutexGuard<'_, Uses> {
@@ -137,7 +156,7 @@ impl Residents {
 
     /// Changes how many bytes may stay, as the memory that is free changes. The parts used the least go if they no longer fit.
     pub fn resize(&self, room: usize) {
-        let out = self.state().resize(room, &self.sizes);
+        let out = self.state().resize(room);
         self.free(&out);
     }
 
@@ -152,7 +171,7 @@ impl Residents {
     pub fn ask(&self, part: usize) {
         // Also those that stay, whose memory the system may have needed, but not if there is room for all.
         let state = self.state();
-        if state.stays[part] && state.room >= self.sizes.iter().sum() {
+        if state.stays[part] && state.room >= state.sizes.iter().sum() {
             return;
         }
         drop(state);
@@ -161,55 +180,99 @@ impl Residents {
 
     /// Notes that a part has been used, and decides whether it stays.
     pub fn used(&self, part: usize) {
-        let out = self.state().used(part, &self.sizes);
+        let out = self.state().used(part);
         self.free(&out);
     }
 }
 
 impl Uses {
-    /// The parts that go.
-    fn resize(&mut self, room: usize, sizes: &[usize]) -> Vec<usize> {
+    /// For parts of these bytes, none of which stays yet, and a place of `room`.
+    pub fn new(sizes: Vec<usize>, room: usize) -> Uses {
+        let count = sizes.len();
+        Uses { sizes, score: vec![0.0; count], next: 1.0, stays: vec![false; count], held: 0, room }
+    }
+
+    /// The bytes of the parts that stay.
+    pub fn held(&self) -> usize {
+        self.held
+    }
+
+    /// Changes the bytes of the place, and returns the parts that no longer stay because they do not fit: those used the
+    /// least.
+    pub fn resize(&mut self, room: usize) -> Vec<usize> {
         self.room = room;
         if self.held <= room {
             return Vec::new();
         }
-        let (out, held) = self.least(f64::INFINITY, self.held, sizes);
+        let (out, held) = self.least(f64::INFINITY, self.held);
         out.iter().for_each(|&i| self.stays[i] = false);
         self.held = held;
         out
     }
 
     /// Those that stay, used less than `score`, that have to go for `held` bytes to fit, and the bytes that are left.
-    fn least(&self, score: f64, mut held: usize, sizes: &[usize]) -> (Vec<usize>, usize) {
-        let mut less: Vec<usize> = (0..sizes.len()).filter(|&i| self.stays[i] && self.score[i] < score).collect();
+    fn least(&self, score: f64, mut held: usize) -> (Vec<usize>, usize) {
+        let mut less: Vec<usize> = (0..self.sizes.len()).filter(|&i| self.stays[i] && self.score[i] < score).collect();
         less.sort_unstable_by(|&a, &b| self.score[a].total_cmp(&self.score[b]));
         let mut out = Vec::new();
         for i in less {
             if held <= self.room {
                 break;
             }
-            held -= sizes[i];
+            held -= self.sizes[i];
             out.push(i);
         }
         (out, held)
     }
 
-    /// The parts that go.
-    fn used(&mut self, part: usize, sizes: &[usize]) -> Vec<usize> {
-        self.score[part] += self.next;
-        // A use counts half after each part has had 64 uses on average.
-        self.next *= 2f64.powf(1.0 / (64 * sizes.len()) as f64);
+    /// Notes `times` uses of a part, which change nothing until [`Uses::change`]. Each one counts half after the parts have had
+    /// 64 on average.
+    pub fn add(&mut self, part: usize, times: usize) {
+        self.score[part] += self.next * times as f64;
+        self.next *= 2f64.powf(times as f64 / (64 * self.sizes.len()) as f64);
         if self.next > 1e100 {
             self.score.iter_mut().for_each(|s| *s /= self.next);
             self.next = 1.0;
         }
+    }
+
+    /// Brings the parts that are used the most: where there is room, and in place of others if they have `margin` recent uses
+    /// more than all those that go, so that they do not come and go. They have up to `most` bytes, or are one part. Returns
+    /// those that go and those that come, the most used first.
+    pub fn change(&mut self, most: usize, margin: f64) -> (Vec<usize>, Vec<usize>) {
+        let fits = |&i: &usize| !self.stays[i] && self.score[i] > 0.0 && self.sizes[i] <= self.room;
+        let mut others: Vec<usize> = (0..self.sizes.len()).filter(fits).collect();
+        others.sort_by(|&a, &b| self.score[b].total_cmp(&self.score[a]));
+        let (mut gone, mut come, mut bytes) = (Vec::new(), Vec::new(), 0);
+        for i in others {
+            bytes += self.sizes[i];
+            if bytes > most && !come.is_empty() {
+                break;
+            }
+            let (out, held) = self.least(f64::INFINITY, self.held + self.sizes[i]);
+            let lost: f64 = out.iter().map(|&i| self.score[i]).sum();
+            if !out.is_empty() && self.score[i] < lost + margin * self.next {
+                break;
+            }
+            out.iter().for_each(|&i| self.stays[i] = false);
+            self.stays[i] = true;
+            self.held = held;
+            gone.extend(out);
+            come.push(i);
+        }
+        (gone, come)
+    }
+
+    /// Notes a use of a part that is in memory, and decides whether it stays. Returns the parts that go.
+    fn used(&mut self, part: usize) -> Vec<usize> {
+        self.add(part, 1);
         if self.stays[part] {
             return Vec::new();
         }
         // Its bytes and those of the others are in memory now, so a change reads nothing.
-        let held = self.held + sizes[part];
+        let held = self.held + self.sizes[part];
         let (out, held) = match held > self.room {
-            true => self.least(self.score[part], held, sizes),
+            true => self.least(self.score[part], held),
             false => (Vec::new(), held),
         };
         if held > self.room {
@@ -290,7 +353,7 @@ mod tests {
     fn the_most_used_parts_stay() {
         let sizes: Vec<usize> = (0..40).map(|i| 5 + i * 7 % 11).collect();
         let (room, count) = (150, sizes.len());
-        let mut s = Uses { score: vec![0.0; count], next: 1.0, stays: vec![false; count], held: 0, room };
+        let mut s = Uses::new(sizes.clone(), room);
         let mut rng = crate::Rng::new(4);
         // Every pass uses in order the parts that are often used and one of each four others.
         for often in [0, 20] {
@@ -305,7 +368,7 @@ mod tests {
                         uses += 1;
                         hits += s.stays[i] as usize;
                     }
-                    let out = s.used(i, &sizes);
+                    let out = s.used(i);
                     assert!(out.iter().all(|&o| !s.stays[o]) && (s.stays[i] != out.contains(&i)));
                     let held: usize = (0..count).filter(|&i| s.stays[i]).map(|i| sizes[i]).sum();
                     assert!(held == s.held && held <= room);
@@ -314,15 +377,52 @@ mod tests {
             assert_eq!(hits, uses, "those often used are read again");
         }
         // With less room those used the most stay, and with more nothing goes.
-        let out = s.resize(room / 2, &sizes);
+        let out = s.resize(room / 2);
         assert!(!out.is_empty() && s.held <= room / 2 && s.stays.iter().any(|&s| s));
         let most = out.iter().map(|&i| s.score[i]).fold(0.0, f64::max);
         assert!((0..count).all(|i| !s.stays[i] || s.score[i] >= most));
-        assert!(s.resize(room, &sizes).is_empty());
+        assert!(s.resize(room).is_empty());
         // One that does not fit never stays.
-        let mut s = Uses { score: vec![0.0; 2], next: 1.0, stays: vec![false; 2], held: 0, room: 10 };
-        assert_eq!((s.used(0, &[20, 5]), s.used(1, &[20, 5]), s.used(0, &[20, 5])), (vec![0], vec![], vec![0]));
+        let mut s = Uses::new(vec![20, 5], 10);
+        assert_eq!((s.used(0), s.used(1), s.used(0)), (vec![0], vec![], vec![0]));
         assert!(s.stays[1]);
+    }
+
+    /// Where bringing a part costs, those used the most end there and stay, and those used as much do not take turns.
+    #[test]
+    fn parts_change_with_a_margin() {
+        let mut s = Uses::new(vec![10; 40], 150);
+        let mut rng = crate::Rng::new(4);
+        for often in [0, 20] {
+            let hot = |i: usize| (often..often + 10).contains(&i);
+            let mut late = 0;
+            for pass in 0..600 {
+                let before = s.stays.clone();
+                let (gone, come) = s.change(20, 32.0);
+                assert!(gone.iter().all(|&i| before[i] && !s.stays[i]) && come.iter().all(|&i| !before[i] && s.stays[i]));
+                assert!(come.len() <= 2 && s.held == 10 * s.stays.iter().filter(|&&s| s).count() && s.held <= 150);
+                if pass >= 400 {
+                    late += come.iter().filter(|&&i| hot(i)).count();
+                    assert!((0..40).all(|i| s.stays[i] || !hot(i)), "pass {pass}");
+                }
+                (0..40).filter(|&i| hot(i) || rng.below(4) == 0).for_each(|i| s.add(i, 1 + i % 2));
+            }
+            assert_eq!(late, 0, "those often used come again");
+        }
+        // A large one does not take the place of several that are used more together.
+        let mut s = Uses::new(vec![5, 5, 10], 10);
+        [(0, 6), (1, 6)].into_iter().for_each(|(i, times)| s.add(i, times));
+        assert_eq!(s.change(10, 0.0), (vec![], vec![1, 0]));
+        s.add(2, 10);
+        assert_eq!(s.change(10, 0.0), (vec![], vec![]));
+        s.add(2, 10);
+        assert_eq!(s.change(10, 0.0), (vec![0, 1], vec![2]));
+        // Nothing comes without uses, nor what does not fit.
+        assert_eq!(Uses::new(vec![5; 3], 15).change(15, 0.0), (vec![], vec![]));
+        let mut s = Uses::new(vec![20, 5], 10);
+        s.add(0, 9);
+        s.add(1, 1);
+        assert_eq!(s.change(0, 0.0), (vec![], vec![1]));
     }
 
     #[test]
