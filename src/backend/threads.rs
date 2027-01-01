@@ -12,6 +12,38 @@ use crate::rayon::prelude::*;
 /// What each thread runs: a loop over the tasks it gets, with memory of its own around it.
 type Body<'a> = dyn Fn(&mut dyn Iterator<Item = usize>) + Sync + 'a;
 
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+thread_local!(static WHOLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// Whether this thread has a task of [`whole`]: then it does all of its loops.
+fn alone() -> bool {
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    return WHOLE.get();
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+    false
+}
+
+/// [`run`] for tasks with loops of their own, which each thread does without the others. False, with nothing done, if there
+/// are no other threads or they are at work.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub(crate) fn whole(tasks: usize, init: impl Fn() + Sync, f: impl Fn(usize) + Sync) -> bool {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WHOLE.set(false);
+        }
+    }
+    if alone() || crate::rayon::current_num_threads() == 1 || crate::rayon::current_thread_index().is_some() {
+        return false;
+    }
+    pool::run(tasks, &|tasks: &mut dyn Iterator<Item = usize>| {
+        WHOLE.set(true);
+        let _restore = Restore;
+        init();
+        tasks.for_each(&f);
+    })
+}
+
 /// Runs `f(i)` for `0..tasks` on several threads.
 ///
 /// Inside a Rayon pool the loop runs on that pool, which the caller chose; also when another
@@ -23,6 +55,9 @@ pub(crate) fn run(tasks: usize, f: impl Fn(usize) + Sync) {
 /// Threads that [`run`] takes from here.
 #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn count() -> usize {
+    if alone() {
+        return 1;
+    }
     let rayon = crate::rayon::current_num_threads();
     if rayon == 1 || crate::rayon::current_thread_index().is_some() {
         return rayon;
@@ -35,6 +70,7 @@ pub(crate) fn count() -> usize {
 pub(super) fn few(tasks: usize, f: impl Fn(usize) + Sync) {
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     if tasks > 1
+        && !alone()
         && crate::rayon::current_num_threads() > 1
         && crate::rayon::current_thread_index().is_none()
         && pool::run(tasks, &|tasks: &mut dyn Iterator<Item = usize>| tasks.for_each(&f))
@@ -54,7 +90,7 @@ pub(super) fn run_with<T>(
         let mut memory = init();
         tasks.for_each(|i| f(&mut memory, i));
     };
-    if tasks <= 1 || crate::rayon::current_num_threads() == 1 {
+    if tasks <= 1 || alone() || crate::rayon::current_num_threads() == 1 {
         return body(&mut (0..tasks));
     }
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -75,7 +111,7 @@ pub(super) fn run_with<T>(
 /// means from memory. `add` of 4 M values took 1.6 times as long that way.
 pub(super) fn spread(tasks: usize, f: impl Fn(usize) + Sync) {
     let threads = crate::rayon::current_num_threads();
-    if tasks <= 1 || threads == 1 {
+    if tasks <= 1 || alone() || threads == 1 {
         return (0..tasks).for_each(f);
     }
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -392,6 +428,32 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// The loops inside a task stay in its thread, and afterwards they are shared again. A panic leaves nothing set.
+    #[test]
+    fn whole_tasks_keep_their_loops() {
+        let sums: Vec<AtomicUsize> = (0..50).map(|_| AtomicUsize::new(0)).collect();
+        let task = |i: usize| {
+            let me = std::thread::current().id();
+            let add = |j: usize| {
+                assert!(std::thread::current().id() == me);
+                sums[i].fetch_add(j, Ordering::Relaxed);
+            };
+            run(40, add);
+            few(40, add);
+            spread(40, add);
+        };
+        // The pool may be at work for another test.
+        while !whole(50, || (), task) {
+            if crate::rayon::current_num_threads() == 1 || pool::threads() == 1 {
+                return;
+            }
+            std::thread::yield_now();
+        }
+        assert!(sums.iter().all(|s| s.load(Ordering::Relaxed) == 3 * 780));
+        let r = std::panic::catch_unwind(|| while !whole(8, || (), |i| assert!(i != 5, "task 5")) {});
+        assert!(r.is_err() && !alone());
     }
 
     #[test]

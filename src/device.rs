@@ -236,6 +236,38 @@ impl Device {
         found.map(|(id, _)| id.clone()).unwrap_or_default()
     }
 
+    /// The results of `f(i)` for each of `costs`, such as the experts of a mixture: calculations that do not need each
+    /// other, and what each one costs compared with the others.
+    ///
+    /// On the CPU, several at once, each one in a thread: many small products waste most of their time sharing each one
+    /// among the threads. One after another, and each one with all the threads, where that is better or needed: on the other
+    /// devices, if one costs so much that the others would wait for it, outside [`no_grad`](crate::no_grad), and while a
+    /// [`Profile`](crate::profile::Profile) runs.
+    ///
+    /// ```
+    /// use forja::{Device, Tensor, no_grad};
+    /// let x = Tensor::ones(&[2, 3], &Device::cpu());
+    /// let all = no_grad(|| x.device().at_once(&[1; 5], |i| (&x * i as f32).sum().item()));
+    /// assert_eq!(all, [0.0, 6.0, 12.0, 18.0, 24.0]);
+    /// ```
+    pub fn at_once<T: Send>(&self, costs: &[usize], f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+        #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        if *self == Device::cpu() && costs.len() > 1 && !crate::tensor::grad_enabled() && !crate::profile::running() {
+            use crate::backend::threads;
+            let most = costs.iter().copied().max().unwrap_or_default();
+            if costs.iter().sum::<usize>() >= most.saturating_mul(threads::count()) {
+                let done: Vec<_> = costs.iter().map(|_| std::sync::OnceLock::new()).collect();
+                let modes = crate::tensor::inherit_modes();
+                let task = |i: usize| drop(done[i].set(std::sync::Mutex::new(f(i))));
+                if threads::whole(costs.len(), &modes, task) {
+                    let take = |v: std::sync::OnceLock<std::sync::Mutex<T>>| v.into_inner()?.into_inner().ok();
+                    return done.into_iter().map(|v| take(v).expect("every task ran")).collect();
+                }
+            }
+        }
+        (0..costs.len()).map(f).collect()
+    }
+
     /// The memory of the device now: that of the host for the CPU (on Linux and Windows) and the NPUs. `None`
     /// if the driver does not tell, as Metal and DX12. `free` is what this program can still take,
     /// with its idle buffers and no more than [`Device::limit_memory`] lets it. See

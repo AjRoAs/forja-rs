@@ -305,3 +305,32 @@ fn operands_out_of_range() {
         );
     }
 }
+
+/// Each task has the modes of the caller, and gives the same bits as alone, whatever the device and the costs.
+#[test]
+fn tasks_at_once_give_the_same_bits() {
+    for dev in devices() {
+        let mut rng = Rng::new(5);
+        let w = Tensor::randn(&[40, 96, 64], &mut rng, &dev).to_dtype(DType::Q8_0);
+        let x = Tensor::randn(&[3, 64], &mut rng, &dev);
+        let leaf = Tensor::randn(&[64, 64], &mut rng, &dev).requires_grad();
+        let task = |i: usize| {
+            let y = x.matmul(&leaf).matmul_t(&w.narrow_stored(i, 1).squeeze(&[0])).softmax(-1);
+            (y.to_bytes(), y.is_tracked())
+        };
+        // Balanced, and one that costs more than all the others.
+        let uneven: Vec<usize> = (0..40).map(|i| if i == 7 { 1000 } else { 1 }).collect();
+        for ty in [DType::F32, DType::BF16] {
+            autocast(ty, || {
+                let alone: Vec<_> = no_grad(|| (0..40).map(task).collect());
+                assert!(alone.iter().all(|a| !a.1));
+                for costs in [&[1; 40][..], &uneven] {
+                    assert!(no_grad(|| dev.at_once(costs, task)) == alone, "{ty:?} on {}", dev.name());
+                }
+                // With gradients, in order and recorded.
+                assert!(dev.at_once(&[1; 4], task).iter().all(|a| a.1));
+            });
+        }
+        assert!(no_grad(|| dev.at_once(&[], task)).is_empty());
+    }
+}

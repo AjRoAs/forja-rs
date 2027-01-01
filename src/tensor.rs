@@ -253,7 +253,7 @@ pub fn no_grad<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// Gives a new thread the modes of this one: [`no_grad`] and [`autocast::autocast`].
-pub(crate) fn inherit_modes() -> impl FnOnce() + Send {
+pub(crate) fn inherit_modes() -> impl Fn() + Send + Sync {
     let (no_grad, products) = (NO_GRAD.get(), autocast::mode());
     move || {
         NO_GRAD.set(no_grad);
