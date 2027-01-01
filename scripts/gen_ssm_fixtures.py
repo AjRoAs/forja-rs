@@ -1,5 +1,5 @@
-"""Writes tests/data/ssm.safetensors: Mamba selective scan, Mamba block, RWKV WKV, RWKV block and the Mamba-2 mixer of
-transformers computed by PyTorch in double precision, with their gradients, for tests/ssm.rs.
+"""Writes tests/data/ssm.safetensors: Mamba selective scan, Mamba block, RWKV WKV, RWKV block, the Mamba-2 mixer of
+transformers and two RWKV-v7 blocks computed by PyTorch in double precision, with their gradients, for tests/ssm.rs.
 
 Usage: python scripts/gen_ssm_fixtures.py   (needs torch, transformers and safetensors)
 """
@@ -264,6 +264,64 @@ for name, groups, bias in [("mamba2", 1, False), ("mamba2_groups", 2, True)]:
     mx = r(2, 10, 8).requires_grad_()
     save_grad_case(name, {"x": mx, **dict(mixer.named_parameters())}, [mixer(mx)])
 torch.float32, torch.Tensor.float = float32, to_float
+
+
+# 6. Two RWKV-v7 blocks, the first of a model and another. Transformers has only v4, so this is the graph of llama.cpp
+# (src/models/rwkv7-base.cpp, and ggml_compute_forward_rwkv_wkv7_f32 for the recurrence) with the names and layouts of
+# the published .pth files. llama.cpp writes exp(-0.5) as 0.606531.
+def rwkv7_block(p, x, first):
+    B, T, C = x.shape
+    H, N = p["att.r_k"].shape
+    at = lambda name: x1 + (token_shift(x1) - x1) * p[f"att.x_{name}"]
+    linear = lambda name, x: F.linear(x, p[f"att.{name}.weight"])
+    x1 = F.layer_norm(x, (C,), p["ln1.weight"], p["ln1.bias"], eps=eps)
+    receptance = linear("receptance", at("r")).view(B, T, H, N)
+    w = torch.tanh(at("w") @ p["att.w1"]) @ p["att.w2"] + p["att.w0"]
+    w = torch.exp(torch.sigmoid(w) * -torch.exp(torch.tensor(-0.5))).view(B, T, H, N)
+    k, v = linear("key", at("k")), linear("value", at("v"))
+    if first is None:
+        first = v
+    else:
+        v = v + (first - v) * torch.sigmoid(at("v") @ p["att.v1"] @ p["att.v2"] + p["att.v0"])
+    g = torch.sigmoid(at("g") @ p["att.g1"]) @ p["att.g2"]
+    a = torch.sigmoid(at("a") @ p["att.a1"] @ p["att.a2"] + p["att.a0"])
+    kk = F.normalize((k * p["att.k_k"]).view(B, T, H, N), dim=-1, eps=1e-12)
+    ka = k * p["att.k_a"]
+    k = (k + (a * ka - ka)).view(B, T, H, N)
+    v, a = v.view(B, T, H, N), a.view(B, T, H, N)
+    s, ys = torch.zeros(B, H, N, N), []  # [.., value, key]
+    for t in range(T):
+        sa = torch.einsum("bhj,bhij->bhi", -kk[:, t], s)
+        s = s * w[:, t, :, None] + torch.einsum("bhi,bhj->bhij", v[:, t], k[:, t])
+        s = s + torch.einsum("bhi,bhj->bhij", sa, kk[:, t] * a[:, t])
+        ys.append(torch.einsum("bhij,bhj->bhi", s, receptance[:, t]))
+    y = torch.stack(ys, 1).reshape(B * T, C)
+    y = F.group_norm(y, H, p["att.ln_x.weight"], p["att.ln_x.bias"], eps=64 * eps).view(B, T, C)
+    y = y + (v * (k * receptance * p["att.r_k"]).sum(-1, keepdim=True)).view(B, T, C)
+    x = x + linear("output", y * g)
+    x2 = F.layer_norm(x, (C,), p["ln2.weight"], p["ln2.bias"], eps=eps)
+    xk = x2 + (token_shift(x2) - x2) * p["ffn.x_k"]
+    return x + F.linear(F.relu(F.linear(xk, p["ffn.key.weight"])) ** 2, p["ffn.value.weight"]), first
+
+
+C, H, FF = 8, 2, 12
+blocks = []
+for i in range(2):
+    p = {f"ln{n}.weight": 1 + r(C) * 0.2 for n in (1, 2)} | {f"ln{n}.bias": r(C) * 0.1 for n in (1, 2)}
+    p |= {f"att.x_{n}": 0.5 + r(1, 1, C) * 0.2 for n in "rwkvag"} | {"ffn.x_k": 0.5 + r(1, 1, C) * 0.2}
+    for n, rank in zip("wavg" if i else "wag", (2, 3, 2, 4) if i else (2, 3, 4)):
+        p |= {f"att.{n}1": r(C, rank) * 0.5, f"att.{n}2": r(rank, C) * 0.5}
+        if n != "g":
+            p[f"att.{n}0"] = r(1, 1, C) * 0.5
+    p |= {"att.k_k": 0.8 + r(1, 1, C) * 0.1, "att.k_a": 1 + r(1, 1, C) * 0.1, "att.r_k": r(H, C // H) * 0.3}
+    p |= {f"att.{n}.weight": r(C, C) * 0.3 for n in ("receptance", "key", "value", "output")}
+    p |= {"att.ln_x.weight": 1 + r(C) * 0.2, "att.ln_x.bias": r(C) * 0.1}
+    p |= {"ffn.key.weight": r(FF, C) * 0.3, "ffn.value.weight": r(C, FF) * 0.3}
+    blocks.append({k: single(t).requires_grad_() for k, t in p.items()})
+mx = r(2, 6, C).requires_grad_()
+mid, first = rwkv7_block(blocks[0], mx, None)
+end, _ = rwkv7_block(blocks[1], mid, first)
+save_grad_case("rwkv7", {"x": mx, **{f"{i}.{k}": t for i, p in enumerate(blocks) for k, t in p.items()}}, [end])
 
 dest = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).parent.parent / "tests/data/ssm.safetensors"
 save_file(out, str(dest))

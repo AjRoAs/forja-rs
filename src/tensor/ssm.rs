@@ -1,5 +1,5 @@
 //! State-space and linear-recurrence scans composed from differentiable tensor operations:
-//! Mamba's [`Tensor::selective_scan`] and RWKV's [`Tensor::wkv`].
+//! Mamba's [`Tensor::selective_scan`] and RWKV's [`Tensor::wkv`] and [`Tensor::wkv7`].
 
 use super::sequence::plain;
 use super::*;
@@ -263,5 +263,55 @@ impl Tensor {
             .sum_axis(3)
             .reshape(&[batch, time, heads, vd]);
         (y, last)
+    }
+
+    /// Multi-head linear state recurrence of RWKV-v7 (Goose), whose state can also forget by directions.
+    ///
+    /// For each step `t = 0..time`, in each head:
+    /// - `s[t] = w[t] * s[t - 1] + b[t]^T (a[t] s[t - 1]) + k[t]^T v[t]`, with `w` a factor for each row
+    /// - `y[t] = r[t] s[t]`
+    ///
+    /// Shapes: `r`, `k`, `w`, `a` and `b` `[batch, time, heads, k_dim]`, `v` `[batch, time, heads, v_dim]`, optional
+    /// initial `state` `[batch, heads, k_dim, v_dim]` (ggml has its last two axes the other way round).
+    ///
+    /// Returns `(y, last_state)` with shapes `[batch, time, heads, v_dim]` and `[batch, heads, k_dim, v_dim]`.
+    ///
+    /// It goes step by step, unlike [`Tensor::wkv`]: joining steps in pairs would take products of `k_dim` by `k_dim`
+    /// matrices.
+    pub fn wkv7(
+        r: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        w: &Tensor,
+        a: &Tensor,
+        b: &Tensor,
+        state: Option<&Tensor>,
+    ) -> (Tensor, Tensor) {
+        let &[batch, time, heads, kd] = k.shape() else {
+            panic!("wkv7 expects k [batch, time, heads, k_dim], got {:?}", k.shape());
+        };
+        for (name, t) in [("r", r), ("w", w), ("a", a), ("b", b)] {
+            assert_eq!(t.shape(), k.shape(), "{name} shape {:?} != k shape {:?}", t.shape(), k.shape());
+        }
+        let vd = *v.shape().last().unwrap_or(&0);
+        assert_eq!(v.shape(), [batch, time, heads, vd], "v shape {:?} incompatible with k shape {:?}", v.shape(), k.shape());
+        let mut s = match state {
+            Some(s) => s.clone(),
+            None => Tensor::zeros(&[batch, heads, kd, vd], k.device()).to_dtype(k.dtype()),
+        };
+        assert_eq!(s.shape(), [batch, heads, kd, vd], "state {:?} for k {:?} and v {:?}", s.shape(), k.shape(), v.shape());
+        if time == 0 {
+            return (v.clone(), s);
+        }
+        let [r, k, v, w, a, b] = [r, k, v, w, a, b].map(|t| t.permute(&[0, 2, 1, 3]));
+        let mut ys = Vec::with_capacity(time);
+        for t in 0..time {
+            let row = |x: &Tensor| x.narrow(2, t, 1);
+            let column = |x: &Tensor| row(x).transpose(-1, -2);
+            let added = &(&column(&b) * &row(&a).matmul(&s)) + &(&column(&k) * &row(&v));
+            s = &(&column(&w) * &s) + &added;
+            ys.push(row(&r).matmul(&s));
+        }
+        (Tensor::cat(&ys.iter().collect::<Vec<_>>(), 2).permute(&[0, 2, 1, 3]), s)
     }
 }

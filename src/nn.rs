@@ -43,6 +43,8 @@ mod quantizer;
 mod recurrent;
 #[path = "nn/rwkv.rs"]
 mod rwkv;
+#[path = "nn/rwkv7.rs"]
+mod rwkv7;
 #[path = "nn/pool.rs"]
 mod pool;
 #[path = "nn/sequence.rs"]
@@ -76,6 +78,7 @@ use quantizer::Observer;
 pub use quantizer::{QuantWeight, Quantizer};
 pub use recurrent::*;
 pub use rwkv::*;
+pub use rwkv7::*;
 pub use pool::*;
 pub use sequence::*;
 #[doc(hidden)]

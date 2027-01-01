@@ -112,8 +112,8 @@ pub trait Module {
     }
 }
 
-/// A field of a layer in [`submodules!`](crate::submodules): a parameter, a module, or a `Vec` or
-/// `Option` of modules.
+/// A field of a layer in [`submodules!`](crate::submodules): a parameter, a module, an `Option` of either, or a `Vec`
+/// of modules.
 pub trait Submodule {
     /// Adds the parameters to `out`, with `name` in front of theirs.
     fn named_params(&self, name: &str, out: &mut Vec<(String, Param)>);
@@ -190,6 +190,14 @@ impl<M: Module> Submodule for Option<M> {
 impl Submodule for Param {
     fn named_params(&self, name: &str, out: &mut Vec<(String, Param)>) {
         out.push((name.to_string(), self.clone()));
+    }
+    fn named_children<'a>(&'a self, _: &str, _: &mut Vec<(String, &'a dyn Module)>) {}
+    fn named_children_mut<'a>(&'a mut self, _: &str, _: &mut Vec<(String, &'a mut dyn Module)>) {}
+}
+
+impl Submodule for Option<Param> {
+    fn named_params(&self, name: &str, out: &mut Vec<(String, Param)>) {
+        out.extend(self.iter().map(|p| (name.to_string(), p.clone())));
     }
     fn named_children<'a>(&'a self, _: &str, _: &mut Vec<(String, &'a dyn Module)>) {}
     fn named_children_mut<'a>(&'a mut self, _: &str, _: &mut Vec<(String, &'a mut dyn Module)>) {}
