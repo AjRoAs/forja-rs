@@ -356,14 +356,18 @@ impl Remote {
 }
 
 impl Remote {
+    /// Whether the server of this device takes tensors from that of the other by itself.
+    fn fetches(&self, other: &Remote) -> bool {
+        // A browser cannot wait for the permit.
+        !cfg!(target_arch = "wasm32") && self.link.peers.contains(&other.link.address)
+    }
     /// A tensor of another server, brought by this one if it is allowed to connect there. It costs a
     /// trip to the other one, for the permit.
     fn fetch(&self, other: &Remote, id: u64, words: usize) -> Option<Buf> {
-        let address = &other.link.address;
-        // A browser cannot wait for the permit.
-        if cfg!(target_arch = "wasm32") || !self.link.peers.contains(address) {
+        if !self.fetches(other) {
             return None;
         }
+        let address = &other.link.address;
         let device = other.device;
         let permit = match other.answer(|ask| Request::Lend { device, id, words, ask }) {
             Ok(Reply::Permit { permit, .. }) => permit,
@@ -503,6 +507,10 @@ impl Backend for Remote {
             to,
         }));
         Some(self.held(to))
+    }
+    fn reaches(&self, from: &Device) -> bool {
+        let other: Option<&Remote> = from.backend().as_any().and_then(|a| a.downcast_ref());
+        other.is_some_and(|o| Arc::ptr_eq(&self.link, &o.link) || self.fetches(o))
     }
 
     fn cast(&self, a: &Buf, from: DType, to: DType, len: usize) -> Buf {
@@ -902,6 +910,9 @@ impl Backend for Remote {
         let ([q, k, v], [decay, gain]) = (qkv, gates);
         self.ask(&[q, k, v, decay, gain, state], Call::GatedDelta { d })
     }
+    fn selective_scan(&self, [u, delta, b, c]: [&Buf; 4], a: &Buf, state: &Buf, s: Selective) -> Option<Buf> {
+        self.ask(&[u, delta, b, c, a, state], Call::SelectiveScan { s })
+    }
     /// By name: the kernels of forja and those that the server knows. The code goes only to a
     /// server that takes it, the first time.
     fn custom(&self, k: &Kernel, inputs: &[&Buf], params: &[u32], out_words: usize) -> Option<Buf> {
@@ -928,7 +939,7 @@ mod tests {
         // which callers have another way, and `computes_64` is in the documentation of the crate.
         // `binary_into` gives the same values and only saves a buffer, which the server reuses.
         // TF32 holds for the whole device: one client would take digits from the others.
-        const OWN: [&str; 31] = [
+        const OWN: [&str; 32] = [
             // `recurrent`, its gradient and the copies that these save go to the server.
             "recurrent_kept",
             "recurrent_kept_grad",
@@ -940,6 +951,8 @@ mod tests {
             // The operations one by one go to the server, whose device may join them.
             "attention_step",
             "attends_prompts",
+            // Without it they are opened first.
+            "attends_blocks",
             "add_rms_norm",
             // Uploaded each time: the server cannot know which one it is.
             "table",

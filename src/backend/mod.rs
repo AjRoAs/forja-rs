@@ -919,6 +919,19 @@ pub struct Delta {
     pub dv: usize,
 }
 
+/// What [`Backend::selective_scan`] runs through.
+#[derive(Clone, Copy, Debug)]
+pub struct Selective {
+    /// Sequences.
+    pub batch: usize,
+    /// Steps of a sequence.
+    pub time: usize,
+    /// Channels, each with a state of its own.
+    pub dim: usize,
+    /// Values of the state of a channel.
+    pub n: usize,
+}
+
 /// Attention of single queries, each over rows of its own: [`Backend::attention_rows`].
 #[derive(Clone, Copy, Debug)]
 pub struct RowAttention {
@@ -1110,6 +1123,10 @@ pub trait Backend: Send + Sync {
     /// through the memory of the program. `None` makes the caller go through it.
     fn receive(&self, _from: &crate::Device, _a: &Buf, _words: usize) -> Option<Buf> {
         None
+    }
+    /// Whether [`Backend::receive`] has such a way from this device.
+    fn reaches(&self, _from: &crate::Device) -> bool {
+        false
     }
     /// Several [`Backend::download`]s, with a single wait where the backend can.
     fn download_many(&self, parts: &[(&Buf, usize)]) -> Vec<Vec<u32>> {
@@ -1446,6 +1463,11 @@ pub trait Backend: Send + Sync {
     fn attention(&self, _q: &Buf, _k: &Buf, _v: &Buf, _a: &Attention) -> Option<Buf> {
         None
     }
+    /// Whether [`Backend::attention`] and [`Backend::attention_rows`] read keys and values quantized in this type, whose
+    /// rows are whole words.
+    fn attends_blocks(&self, _dtype: DType) -> bool {
+        false
+    }
     /// Attention of queries `[heads, n, d]` over keys and values `[kv_heads, room, d]` where query `i`
     /// of every head sees `at[i][1]` rows from `at[i][0]` on: `at` `[n, 2]` holds integers, and no
     /// count is 0. `None` as for [`Backend::softmax`].
@@ -1526,6 +1548,12 @@ pub trait Backend: Send + Sync {
     /// keys and values, `decay` and `gain`, and the first state: the outputs `[heads, time, dv]` and
     /// after them the last state `[heads, dk, dv]`. `None` as for [`Backend::softmax`].
     fn gated_delta(&self, _qkv: [&Buf; 3], _gates: [&Buf; 2], _state: &Buf, _d: Delta) -> Option<Buf> {
+        None
+    }
+    /// The scan of [`Tensor::selective_scan`](crate::Tensor::selective_scan) from `u`, `delta`, `b` and `c`, the last two
+    /// `[batch, time, n]`, `a` and the first state: the outputs `[batch, time, dim]`, without `d` and `z`, and after them
+    /// the last state `[batch, dim, n]`. `None` as for [`Backend::softmax`].
+    fn selective_scan(&self, _udbc: [&Buf; 4], _a: &Buf, _state: &Buf, _s: Selective) -> Option<Buf> {
         None
     }
     /// Runs a [`Kernel`] from outside forja over a new buffer of `out_words` words, one work item

@@ -13,6 +13,8 @@ pub struct LowRank {
     a: Tensor,
     b: Tensor,
     scale: f32,
+    /// See [`LowRank::by_rows`].
+    rows: Option<Tensor>,
 }
 
 impl LowRank {
@@ -37,7 +39,7 @@ impl LowRank {
             return Err(bad(format!("a LoRA scale of {scale}")));
         }
         let (a, b) = (a.detach().to_dtype(DType::F32), b.detach().to_dtype(DType::F32));
-        Ok(LowRank { a, b, scale })
+        Ok(LowRank { a, b, scale, rows: None })
     }
 
     /// `A`, in `F32`.
@@ -60,9 +62,26 @@ impl LowRank {
         LowRank { scale: self.scale * strength, ..self.clone() }
     }
 
+    /// The same with a strength for each row of what it multiplies: `strengths` is `[rows]`, or `[rows, 1]`, and a product
+    /// with another number of rows panics. So a layer computes texts with this adapter and without it at once, each row
+    /// as with [`LowRank::times`].
+    ///
+    /// It is no longer one matrix: [`LowRank::delta`], and with it adding it to a weight, is an error.
+    pub fn by_rows(&self, strengths: &Tensor) -> Result<LowRank> {
+        if !matches!(strengths.shape(), [_] | [_, 1]) || !strengths.dtype().is_float() {
+            let (shape, dtype) = (strengths.shape(), strengths.dtype());
+            return Err(bad(format!("{shape:?} {dtype:?} are not the strengths of a LoRA for each row")));
+        }
+        let rows = strengths.detach().to_dtype(DType::F32).reshape(&[strengths.len(), 1]).to_device(self.a.device());
+        Ok(LowRank { rows: Some(rows), ..self.clone() })
+    }
+
     /// `scale * B A` in the shape of the weight, or an error if it does not have that many values.
     pub fn delta(&self, shape: &[usize]) -> Result<Tensor> {
         self.check(shape)?;
+        if self.rows.is_some() {
+            return Err(bad("a LoRA with a strength for each row is not one matrix".into()));
+        }
         Ok((self.b.matmul(&self.a) * self.scale).reshape(shape))
     }
 
@@ -82,18 +101,27 @@ impl LowRank {
 
     /// `scale * B (A x)`, what it adds to the product of a linear layer.
     pub(super) fn product(&self, x: &Tensor) -> Tensor {
-        x.to_dtype(DType::F32).matmul_t(&self.a).matmul_t(&self.b) * self.scale
+        let y = x.to_dtype(DType::F32).matmul_t(&self.a);
+        let Some(rows) = &self.rows else { return y.matmul_t(&self.b) * self.scale };
+        assert!(x.rank() == 2 && x.shape()[0] == rows.len(), "{} strengths of a LoRA for {:?}", rows.len(), x.shape());
+        // On the thin side, which has fewer values.
+        (&y * rows).matmul_t(&self.b) * self.scale
+    }
+
+    /// For the outputs `at..at + len` of the weight.
+    pub(super) fn outputs(&self, at: usize, len: usize) -> LowRank {
+        LowRank { b: self.b.narrow(0, at, len), ..self.clone() }
     }
 
     pub(crate) fn to_device(&self, device: &Device) -> LowRank {
         let (a, b) = (self.a.to_device(device), self.b.to_device(device));
-        LowRank { a, b, scale: self.scale }
+        LowRank { a, b, scale: self.scale, rows: self.rows.as_ref().map(|r| r.to_device(device)) }
     }
 
     /// The same for the weight stored as `[inputs, outputs]`.
     #[cfg(feature = "std")]
     pub(super) fn transposed(&self) -> LowRank {
         let (a, b) = (self.b.transpose(-1, -2), self.a.transpose(-1, -2));
-        LowRank { a, b, scale: self.scale }
+        LowRank { a, b, ..self.clone() }
     }
 }

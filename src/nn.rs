@@ -19,12 +19,16 @@ mod fractional_pool;
 mod group;
 #[path = "nn/init.rs"]
 mod initializer;
+#[path = "nn/latent.rs"]
+mod latent;
 #[path = "nn/layers.rs"]
 mod layers;
 #[path = "nn/lora.rs"]
 mod lora;
 #[path = "nn/mamba.rs"]
 mod mamba;
+#[path = "nn/mamba2.rs"]
+mod mamba2;
 #[path = "nn/moe.rs"]
 mod moe;
 #[path = "nn/module.rs"]
@@ -39,6 +43,8 @@ mod quantizer;
 mod recurrent;
 #[path = "nn/rwkv.rs"]
 mod rwkv;
+#[path = "nn/rwkv7.rs"]
+mod rwkv7;
 #[path = "nn/pool.rs"]
 mod pool;
 #[path = "nn/sequence.rs"]
@@ -57,11 +63,13 @@ pub use config::*;
 pub use fractional_pool::*;
 pub use group::ParamGroup;
 pub use initializer::*;
+pub use latent::*;
 pub use layers::*;
 pub use lora::*;
 #[cfg(feature = "std")]
 pub(crate) use lora::each_adapter;
 pub use mamba::*;
+pub use mamba2::*;
 pub use moe::*;
 pub use module::*;
 pub use more::*;
@@ -70,6 +78,7 @@ use quantizer::Observer;
 pub use quantizer::{QuantWeight, Quantizer};
 pub use recurrent::*;
 pub use rwkv::*;
+pub use rwkv7::*;
 pub use pool::*;
 pub use sequence::*;
 #[doc(hidden)]

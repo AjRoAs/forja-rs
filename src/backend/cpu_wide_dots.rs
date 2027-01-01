@@ -7,6 +7,9 @@
 //! - `gf2p8affine` moves any bits of a byte anywhere, so it takes a field out in one step.
 //! - `vpermi2b` and `vpmultishiftqb` read the points of a small grid from registers and spread them,
 //!   without a load for each.
+//!
+//! The formats without a grid also run on processors that have neither (Cascade Lake, Cooper Lake), with `NEW` false: a
+//! field then takes a shift and a mask.
 
 // By number, as the instructions of each register go; iterators bring closures, which may be compiled
 // apart and without the instruction set.
@@ -24,6 +27,12 @@ pub fn detected() -> bool {
         && is_x86_feature_detected!("avx512vbmi")
         && is_x86_feature_detected!("gfni")
         && is_x86_feature_detected!("bmi2")
+}
+
+/// Whether [`rows`] takes `dtype` without the instructions of [`detected`].
+pub fn older(dtype: DType) -> bool {
+    let grid = dtype.is_grid() || dtype == DType::TQ1_0;
+    !grid && has_vnni() && is_x86_feature_detected!("bmi2")
 }
 
 /// The matrix of `gf2p8affine` that moves `bits` bits from `from` to `to` and clears the others.
@@ -105,12 +114,32 @@ unsafe fn twice(b: *const u8) -> __m512i {
     unsafe { _mm512_broadcast_i64x4(_mm256_loadu_si256(b.cast())) }
 }
 
-/// One matrix for each half of `v`.
+/// `bits` bits of each byte, moved to bit `to` and without the others: from bit `low` in the first half of `v`, and from
+/// `high` in the second.
 #[inline(always)]
-unsafe fn halves(v: __m512i, low: u64, high: u64) -> __m512i {
+unsafe fn halves<const NEW: bool>(v: __m512i, [low, high]: [usize; 2], bits: usize, to: usize) -> __m512i {
     unsafe {
-        let (l, h) = (low as i64, high as i64);
-        _mm512_gf2p8affine_epi64_epi8::<0>(v, _mm512_set_epi64(h, h, h, h, l, l, l, l))
+        let (l, h) = (field(low, bits, to) as i64, field(high, bits, to) as i64);
+        let each = |l, h| _mm512_set_epi64(h, h, h, h, l, l, l, l);
+        if NEW {
+            return _mm512_gf2p8affine_epi64_epi8::<0>(v, each(l, h));
+        }
+        let v = _mm512_srlv_epi64(v, each(low as i64, high as i64));
+        let v = _mm512_and_si512(v, _mm512_set1_epi8((1 << bits) - 1));
+        _mm512_sllv_epi64(v, _mm512_set1_epi64(to as i64))
+    }
+}
+
+/// The low nibbles of the 16 bytes at `b`, and then the high ones.
+#[inline(always)]
+unsafe fn nibbles_16<const NEW: bool>(b: *const u8) -> __m256i {
+    unsafe {
+        let v = _mm256_broadcastsi128_si256(_mm_loadu_si128(b.cast()));
+        if NEW {
+            let (l, h) = (field(0, 4, 0) as i64, field(4, 4, 0) as i64);
+            return _mm256_gf2p8affine_epi64_epi8::<0>(v, _mm256_set_epi64x(h, h, l, l));
+        }
+        _mm256_and_si256(_mm256_srlv_epi64(v, _mm256_set_epi64x(4, 4, 0, 0)), _mm256_set1_epi8(15))
     }
 }
 
@@ -229,33 +258,22 @@ unsafe fn even_signs(v: __m256i) -> [u64; 4] {
 /// The codes of the block of 256 at `b`.
 ///
 /// # Safety
-/// Needs the instructions of [`detected`] and a whole block, as do the functions below.
+/// Needs the instructions of [`detected`], or [`older`] if not `NEW`, and a whole block, as do the functions below.
 #[inline(always)]
-unsafe fn codes(dtype: DType, b: *const u8) -> Codes {
+unsafe fn codes<const NEW: bool>(dtype: DType, b: *const u8) -> Codes {
     unsafe {
         let mut u = [_mm512_setzero_si512(); 4];
         let mut signs = None;
         let word = |at: usize| b.add(at).cast::<u32>().read_unaligned();
         let long = |at: usize| b.add(at).cast::<u64>().read_unaligned();
         // Bit `n` of 32 bytes, for run `n`, moved to bit `to`.
-        let bit = |at: usize, q: usize, to: usize| {
-            halves(
-                twice(b.add(at)),
-                field(2 * q, 1, to),
-                field(2 * q + 1, 1, to),
-            )
-        };
+        let bit = |at: usize, q: usize, to: usize| halves::<NEW>(twice(b.add(at)), [2 * q, 2 * q + 1], 1, to);
         // Four 2-bit codes per byte, across 32 bytes for every 128 elements.
         let pairs = |at: usize, q: usize| {
             let r = q % 2 * 4;
-            halves(
-                twice(b.add(at + q / 2 * 32)),
-                field(r, 2, 0),
-                field(r + 2, 2, 0),
-            )
+            halves::<NEW>(twice(b.add(at + q / 2 * 32)), [r, r + 2], 2, 0)
         };
-        let nibbles =
-            |at: usize, q: usize| halves(twice(b.add(at + q * 32)), field(0, 4, 0), field(4, 4, 0));
+        let nibbles = |at: usize, q: usize| halves::<NEW>(twice(b.add(at + q * 32)), [0, 4], 4, 0);
         // Loops, and never closures given to iterators: compiled apart, those lose the instruction
         // set and call a function for each instruction.
         match dtype {
@@ -272,9 +290,9 @@ unsafe fn codes(dtype: DType, b: *const u8) -> Codes {
             DType::Q6K => {
                 for q in 0..4 {
                     let (half, r) = (q / 2, q % 2 * 4);
-                    let low = halves(load(b.add(half * 64)), field(r, 4, 0), field(r, 4, 0));
+                    let low = halves::<NEW>(load(b.add(half * 64)), [r, r], 4, 0);
                     let top = twice(b.add(128 + half * 32));
-                    let top = halves(top, field(r, 2, 4), field(r + 2, 2, 4));
+                    let top = halves::<NEW>(top, [r, r + 2], 2, 4);
                     u[q] = _mm512_or_si512(low, top);
                 }
             }
@@ -291,13 +309,9 @@ unsafe fn codes(dtype: DType, b: *const u8) -> Codes {
             }
             DType::IQ4_XS => {
                 let table = _mm512_broadcast_i32x4(_mm_loadu_si128(quant::IQ4.as_ptr().cast()));
-                let (l, h) = (field(0, 4, 0) as i64, field(4, 4, 0) as i64);
-                let matrix = _mm512_set_epi64(h, h, l, l, h, h, l, l);
                 for q in 0..4 {
-                    let v = _mm256_loadu_si256(b.add(8 + q * 32).cast());
-                    let each = _mm512_set_epi64(3, 2, 3, 2, 1, 0, 1, 0);
-                    let v = _mm512_permutexvar_epi64(each, _mm512_castsi256_si512(v));
-                    let v = _mm512_gf2p8affine_epi64_epi8::<0>(v, matrix);
+                    let at = b.add(8 + q * 32);
+                    let v = join(nibbles_16::<NEW>(at), nibbles_16::<NEW>(at.add(16)));
                     u[q] = _mm512_shuffle_epi8(table, v);
                 }
             }
@@ -523,7 +537,7 @@ unsafe fn header(dtype: DType, b: *const u8) -> Header {
 
 /// The weight row at `w`, in blocks of 256, times `R` activation rows from row `i`.
 #[inline(always)]
-unsafe fn dots_256<const R: usize>(dtype: DType, w: *const u8, job: &Job, i: usize) -> [f32; R] {
+unsafe fn dots_256<const NEW: bool, const R: usize>(dtype: DType, w: *const u8, job: &Job, i: usize) -> [f32; R] {
     let (size, groups) = (dtype.block().1, job.k / 256);
     let zero = quant::format(dtype).zero;
     let ternary = matches!(dtype, DType::TQ1_0 | DType::TQ2_0);
@@ -532,7 +546,12 @@ unsafe fn dots_256<const R: usize>(dtype: DType, w: *const u8, job: &Job, i: usi
         let mut total = [_mm512_setzero_ps(); R];
         for g in 0..groups {
             let b = w.add(g * size);
-            let c = codes(dtype, b);
+            if !NEW && R == 1 {
+                for at in (0..size).step_by(64) {
+                    _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(AHEAD + at).cast());
+                }
+            }
+            let c = codes::<NEW>(dtype, b);
             let h = header(dtype, b);
             let four = _mm512_set_epi32(3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0);
             let mut scales = [h.scales; 4];
@@ -586,13 +605,9 @@ unsafe fn dots_256<const R: usize>(dtype: DType, w: *const u8, job: &Job, i: usi
 
 /// The codes of a block of 32.
 #[inline(always)]
-unsafe fn codes_32(dtype: DType, b: *const u8) -> __m256i {
+unsafe fn codes_32<const NEW: bool>(dtype: DType, b: *const u8) -> __m256i {
     unsafe {
-        let nibbles = |at: usize| {
-            let v = _mm256_broadcastsi128_si256(_mm_loadu_si128(b.add(at).cast()));
-            let (l, h) = (field(0, 4, 0) as i64, field(4, 4, 0) as i64);
-            _mm256_gf2p8affine_epi64_epi8::<0>(v, _mm256_set_epi64x(h, h, l, l))
-        };
+        let nibbles = |at: usize| nibbles_16::<NEW>(b.add(at));
         // Bit `i` of the 4 bytes at `at`, as the fifth bit of byte `i`.
         let fifth = |low: __m256i, at: usize| {
             let bits = b.add(at).cast::<u32>().read_unaligned();
@@ -619,29 +634,41 @@ unsafe fn codes_32(dtype: DType, b: *const u8) -> __m256i {
     }
 }
 
+/// How far ahead of the products the weights are asked for, in bytes.
+const AHEAD: usize = 2048;
+
 /// The weight row at `w`, in blocks of 32, times `R` activation rows from row `i`.
 #[inline(always)]
-unsafe fn dots_32<const R: usize>(dtype: DType, w: *const u8, job: &Job, i: usize) -> [f32; R] {
+unsafe fn dots_32<const NEW: bool, const R: usize>(dtype: DType, w: *const u8, job: &Job, i: usize) -> [f32; R] {
     /// Sums under way for each row, for the additions not to wait for one another.
     const WIDE: usize = 4;
     let groups = job.k / 32;
     // SAFETY: the row has `groups` blocks, and the activation rows as many groups.
     unsafe {
         let mut total = [[_mm256_setzero_ps(); WIDE]; R];
+        // The same for two blocks at a time.
+        let mut pairs = [[_mm512_setzero_ps(); WIDE]; R];
         // What the zero point or the minimum adds only needs the sums of the activations.
         let mut rest = [_mm256_setzero_ps(); R];
         // Keep the full batches at a constant count so the compiler can use fixed
         // weight offsets and unroll the eight dot products without tail checks.
         #[inline(always)]
-        unsafe fn batch<const R: usize>(
+        unsafe fn batch<const NEW: bool, const R: usize>(
             dtype: DType, w: *const u8, job: &Job, i: usize, g: usize, count: usize,
-            total: &mut [[__m256; WIDE]; R], rest: &mut [__m256; R],
+            total: &mut [[__m256; WIDE]; R], pairs: &mut [[__m512; WIDE]; R], rest: &mut [__m256; R],
         ) {
             let (size, groups) = (dtype.block().1, job.k / 32);
             let has_min = matches!(dtype, DType::Q4_1 | DType::Q5_1);
             unsafe {
                 let mask = (0xffu32 >> (8 - count)) as u8;
                 let block = |j: usize| w.add((g + j.min(count - 1)) * size);
+                if !NEW && R == 1 {
+                    // One row of activations goes through the weights as fast as they arrive, and by itself the
+                    // processor asks for the next ones too late. Past the end it does nothing.
+                    for at in (0..8 * size).step_by(64) {
+                        _mm_prefetch::<_MM_HINT_T0>(block(0).wrapping_add(AHEAD + at).cast());
+                    }
+                }
                 // The headers of 8 blocks: one at a time, each load waits for the register before it.
                 macro_rules! halves_at {
                     ($at:expr) => {{
@@ -675,12 +702,28 @@ unsafe fn dots_32<const R: usize>(dtype: DType, w: *const u8, job: &Job, i: usiz
                     let sums = _mm256_maskz_loadu_ps(mask, job.x.totals.as_ptr().add(at));
                     rest[r] = _mm256_fmadd_ps(base, sums, rest[r]);
                 }
+                if !NEW && count == 8 {
+                    // A sixth less time than one by one on Cascade Lake.
+                    for j in 0..4 {
+                        let u = join(codes_32::<NEW>(dtype, block(2 * j)), codes_32::<NEW>(dtype, block(2 * j + 1)));
+                        let (a, b) = (2 * j as i32, 2 * j as i32 + 1);
+                        let each = _mm512_set_epi32(b, b, b, b, b, b, b, b, a, a, a, a, a, a, a, a);
+                        for r in 0..R {
+                            let x = job.x.q.as_ptr().add((i + r) * job.k + (g + 2 * j) * 32);
+                            let t = _mm512_dpbusd_epi32(_mm512_setzero_si512(), u, _mm512_loadu_si512(x.cast()));
+                            let s = _mm512_castps256_ps512(_mm256_loadu_ps(scales[r].as_ptr()));
+                            let s = _mm512_permutexvar_ps(each, s);
+                            pairs[r][j] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(t), s, pairs[r][j]);
+                        }
+                    }
+                    return;
+                }
                 for j in 0..8 {
                     // Not as the end of the range: with a constant one, `j % WIDE` is known.
                     if j == count {
                         break;
                     }
-                    let u = codes_32(dtype, block(j));
+                    let u = codes_32::<NEW>(dtype, block(j));
                     for r in 0..R {
                         let x = job.x.q.as_ptr().add((i + r) * job.k + (g + j) * 32);
                         let t = _mm256_dpbusd_epi32(
@@ -697,16 +740,20 @@ unsafe fn dots_32<const R: usize>(dtype: DType, w: *const u8, job: &Job, i: usiz
         }
         let full = groups / 8 * 8;
         for g in (0..full).step_by(8) {
-            batch(dtype, w, job, i, g, 8, &mut total, &mut rest);
+            batch::<NEW, R>(dtype, w, job, i, g, 8, &mut total, &mut pairs, &mut rest);
         }
         if full < groups {
-            batch(dtype, w, job, i, full, groups - full, &mut total, &mut rest);
+            batch::<NEW, R>(dtype, w, job, i, full, groups - full, &mut total, &mut pairs, &mut rest);
         }
         let mut out = [0.0; R];
         for r in 0..R {
             let [a, b, c, d] = total[r];
             let all = _mm256_add_ps(_mm256_add_ps(a, b), _mm256_add_ps(c, d));
             out[r] = sum(_mm256_add_ps(all, rest[r]));
+            if !NEW {
+                let [a, b, c, d] = pairs[r];
+                out[r] += _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(a, b), _mm512_add_ps(c, d)));
+            }
         }
         out
     }
@@ -729,7 +776,7 @@ unsafe fn unpack_blocks(dtype: DType, bytes: &[u8], out: &mut Blocks) {
             let b = bytes.as_ptr().add(g * size);
             let to = out.codes.as_mut_ptr().add(g * f.group);
             if f.group == 32 {
-                _mm256_storeu_si256(to.cast(), codes_32(dtype, b));
+                _mm256_storeu_si256(to.cast(), codes_32::<true>(dtype, b));
                 out.d[g] = if dtype == DType::MXFP4 {
                     quant::e8m0_half(*b)
                 } else {
@@ -740,7 +787,7 @@ unsafe fn unpack_blocks(dtype: DType, bytes: &[u8], out: &mut Blocks) {
                 }
                 continue;
             }
-            let c = codes(dtype, b);
+            let c = codes::<true>(dtype, b);
             for q in 0..4 {
                 let mut u = c.u[q];
                 if let Some(signs) = c.signs {
@@ -767,12 +814,38 @@ unsafe fn unpack_blocks(dtype: DType, bytes: &[u8], out: &mut Blocks) {
 }
 
 #[inline(always)]
-unsafe fn dots<const R: usize>(dtype: DType, w: *const u8, job: &Job, i: usize) -> [f32; R] {
+unsafe fn dots<const NEW: bool, const R: usize>(dtype: DType, w: *const u8, job: &Job, i: usize) -> [f32; R] {
     unsafe {
         if dtype.block().0 == 32 {
-            dots_32(dtype, w, job, i)
+            dots_32::<NEW, R>(dtype, w, job, i)
         } else {
-            dots_256(dtype, w, job, i)
+            dots_256::<NEW, R>(dtype, w, job, i)
+        }
+    }
+}
+
+/// Weight rows `r0..r1` times every activation row.
+///
+/// # Safety
+/// As in [`codes`], and nobody else writes columns `r0..r1` of the result.
+#[inline(always)]
+unsafe fn rows_as<const NEW: bool>(dtype: DType, job: &Job, r0: usize, r1: usize) {
+    for r in r0..r1 {
+        // SAFETY: `w` has `n` rows.
+        unsafe {
+            let w = job.w.as_ptr().add(r * job.row_bytes);
+            let out = job.out.get().add(r);
+            let mut i = 0;
+            while i + 4 <= job.m {
+                for (j, y) in dots::<NEW, 4>(dtype, w, job, i).into_iter().enumerate() {
+                    *out.add((i + j) * job.n) = y;
+                }
+                i += 4;
+            }
+            while i < job.m {
+                *out.add(i * job.n) = dots::<NEW, 1>(dtype, w, job, i)[0];
+                i += 1;
+            }
         }
     }
 }
@@ -795,24 +868,8 @@ macro_rules! rows_of {
         }
         $(#[target_feature(enable = "avx2,fma,f16c,bmi2,gfni,avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi")]
         unsafe fn $name(job: &Job, r0: usize, r1: usize) {
-            for r in r0..r1 {
-                // SAFETY: `w` has `n` rows; only this task writes columns `r0..r1` of the result.
-                unsafe {
-                    let w = job.w.as_ptr().add(r * job.row_bytes);
-                    let out = job.out.get().add(r);
-                    let mut i = 0;
-                    while i + 4 <= job.m {
-                        for (j, y) in dots::<4>(DType::$dtype, w, job, i).into_iter().enumerate() {
-                            *out.add((i + j) * job.n) = y;
-                        }
-                        i += 4;
-                    }
-                    while i < job.m {
-                        *out.add(i * job.n) = dots::<1>(DType::$dtype, w, job, i)[0];
-                        i += 1;
-                    }
-                }
-            }
+            // SAFETY: only this task writes these columns.
+            unsafe { rows_as::<true>(DType::$dtype, job, r0, r1) }
         })*
         /// Weight rows `r0..r1` times every activation row, of which there are few.
         ///
@@ -831,3 +888,27 @@ macro_rules! rows_of {
 rows_of!(q8_0 Q8_0 q4_0 Q4_0 q4_1 Q4_1 q5_0 Q5_0 q5_1 Q5_1 q4k Q4K q5k Q5K q6k Q6K q2k Q2K q3k Q3K iq4_nl IQ4_NL
     iq4_xs IQ4_XS mxfp4 MXFP4 tq1_0 TQ1_0 tq2_0 TQ2_0 iq1_s IQ1_S iq1_m IQ1_M iq2_xxs IQ2_XXS iq2_xs IQ2_XS
     iq2_s IQ2_S iq3_xxs IQ3_XXS iq3_s IQ3_S);
+
+macro_rules! rows_older {
+    ($($name:ident $dtype:ident)*) => {
+        $(#[target_feature(enable = "avx2,fma,f16c,bmi2,avx512f,avx512bw,avx512vl,avx512vnni")]
+        unsafe fn $name(job: &Job, r0: usize, r1: usize) {
+            // SAFETY: only this task writes these columns.
+            unsafe { rows_as::<false>(DType::$dtype, job, r0, r1) }
+        })*
+        /// [`rows`] on processors without VBMI and GFNI.
+        ///
+        /// # Safety
+        /// Needs that [`older`] says so of the format.
+        pub unsafe fn rows_older(job: &Job, r0: usize, r1: usize) {
+            unsafe {
+                match job.dtype {
+                    $(DType::$dtype => $name(job, r0, r1),)*
+                    _ => unreachable!(),
+                }
+            }
+        }
+    };
+}
+rows_older!(old_q8_0 Q8_0 old_q4_0 Q4_0 old_q4_1 Q4_1 old_q5_0 Q5_0 old_q5_1 Q5_1 old_q4k Q4K old_q5k Q5K old_q6k Q6K
+    old_q2k Q2K old_q3k Q3K old_iq4_nl IQ4_NL old_iq4_xs IQ4_XS old_mxfp4 MXFP4 old_tq2_0 TQ2_0);

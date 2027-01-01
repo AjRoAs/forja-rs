@@ -725,6 +725,9 @@ impl Backend for Fuser {
     fn receive(&self, from: &crate::Device, a: &Buf, words: usize) -> Option<Buf> {
         self.inner.receive(from, a, words)
     }
+    fn reaches(&self, from: &crate::Device) -> bool {
+        self.inner.reaches(from)
+    }
     fn shares_memory(&self) -> bool {
         self.inner.shares_memory()
     }
@@ -1035,6 +1038,9 @@ impl Backend for Fuser {
     fn attention_rows(&self, q: &Buf, k: &Buf, v: &Buf, at: &Buf, a: &RowAttention) -> Option<Buf> {
         self.inner.attention_rows(&self.force(q), &self.force(k), &self.force(v), &self.force(at), a)
     }
+    fn attends_blocks(&self, dtype: DType) -> bool {
+        self.inner.attends_blocks(dtype)
+    }
     fn attends_prompts(&self, n: usize, d: usize, cache: DType) -> bool {
         self.inner.attends_prompts(n, d, cache)
     }
@@ -1103,6 +1109,10 @@ impl Backend for Fuser {
     fn gated_delta(&self, qkv: [&Buf; 3], gates: [&Buf; 2], state: &Buf, d: Delta) -> Option<Buf> {
         let (qkv, gates) = (qkv.map(|b| self.force(b)), gates.map(|b| self.force(b)));
         self.inner.gated_delta(qkv.each_ref(), gates.each_ref(), &self.force(state), d)
+    }
+    fn selective_scan(&self, udbc: [&Buf; 4], a: &Buf, state: &Buf, s: Selective) -> Option<Buf> {
+        let udbc = udbc.map(|b| self.force(b));
+        self.inner.selective_scan(udbc.each_ref(), &self.force(a), &self.force(state), s)
     }
     fn custom(&self, k: &Kernel, inputs: &[&Buf], params: &[u32], out_words: usize) -> Option<Buf> {
         if std::ptr::eq(k, crate::backend::flags::to_floats()) {

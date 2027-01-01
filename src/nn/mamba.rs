@@ -40,12 +40,12 @@ impl MambaConfig {
     }
 }
 
-/// Recurrent state carried between calls to [`Mamba::step`].
+/// Recurrent state carried between calls to [`Mamba::step`] or [`Mamba2::step`](super::Mamba2::step).
 #[derive(Clone, Default)]
 pub struct MambaCache {
-    /// Last `conv - 1` inputs before the depthwise convolution, `[batch, inner, conv - 1]`.
+    /// Last `conv - 1` inputs before the depthwise convolution, `[batch, channels, conv - 1]`.
     pub conv_state: Option<Tensor>,
-    /// Last SSM state, `[batch, inner, state]`.
+    /// Last SSM state: `[batch, inner, state]`, or `[batch, heads, head_dim, state]` in Mamba-2.
     pub ssm_state: Option<Tensor>,
 }
 
@@ -59,6 +59,25 @@ impl MambaCache {
         self.conv_state = None;
         self.ssm_state = None;
     }
+}
+
+/// The depthwise `conv`, which pads `kernel - 1` zeros on the left, over `x` `[batch, channels, time]`. With `state`, the
+/// inputs of the last call take the place of the zeros, and those of this one are kept.
+pub(super) fn causal_conv(conv: &Conv, x: &Tensor, state: Option<&mut Option<Tensor>>) -> Tensor {
+    let Some(state) = state else {
+        return conv.forward(x);
+    };
+    let keep = conv.options.padding[0].0;
+    if keep == 0 {
+        return conv.forward(x);
+    }
+    let shape = [x.shape()[0], x.shape()[1], keep];
+    let prev = state.clone().unwrap_or_else(|| Tensor::zeros(&shape, x.device()).to_dtype(x.dtype()));
+    let joined = Tensor::cat(&[&prev, x], 2);
+    *state = Some(joined.narrow(2, x.shape()[2], keep).detach());
+    let mut without_padding = conv.options.clone();
+    without_padding.padding = Vec::new();
+    conv.run(&joined, &without_padding)
 }
 
 /// Mamba-1 selective state space mixer over `[batch, time, size]`.
@@ -130,26 +149,8 @@ impl Mamba {
         let z_part = xz.narrow(2, self.inner, self.inner);
         let x_ch = x_part.permute(&[0, 2, 1]);
 
-        let keep = self.conv - 1;
-        let x_conv = if let Some(cache) = cache.as_deref_mut() {
-            let prev = cache.conv_state.clone().unwrap_or_else(|| {
-                Tensor::zeros(&[batch, self.inner, keep], x.device()).to_dtype(x.dtype())
-            });
-            let joined = if keep > 0 {
-                Tensor::cat(&[&prev, &x_ch], 2)
-            } else {
-                x_ch.clone()
-            };
-            if keep > 0 {
-                let total = joined.shape()[2];
-                cache.conv_state = Some(joined.narrow(2, total - keep, keep).detach());
-            }
-            let mut conv_no_pad = self.conv1d.options.clone();
-            conv_no_pad.padding = Vec::new();
-            self.conv1d.run(&joined, &conv_no_pad).permute(&[0, 2, 1])
-        } else {
-            self.conv1d.forward(&x_ch).permute(&[0, 2, 1])
-        };
+        let conv_state = cache.as_deref_mut().map(|c| &mut c.conv_state);
+        let x_conv = causal_conv(&self.conv1d, &x_ch, conv_state).permute(&[0, 2, 1]);
 
         let x_act = x_conv.silu();
         let dbl = self.x_proj.forward(&x_act);

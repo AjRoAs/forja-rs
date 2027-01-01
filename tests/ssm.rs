@@ -1,8 +1,8 @@
-//! Mamba (`Tensor::selective_scan`, `nn::Mamba`, `nn::MambaCache`) and RWKV (`Tensor::wkv`,
-//! `nn::RwkvBlock`, `nn::RwkvCache`) against PyTorch in double precision on the CPU and single
+//! Mamba (`Tensor::selective_scan`, `nn::Mamba`, `nn::Mamba2`, `nn::MambaCache`) and RWKV (`Tensor::wkv`,
+//! `Tensor::wkv7`, `nn::RwkvBlock`, `nn::Rwkv7Block`, `nn::RwkvCache`) against PyTorch in double precision on the CPU and single
 //! precision on every device. Fixtures come from `scripts/gen_ssm_fixtures.py`.
 
-use forja::nn::{Mamba, MambaCache, MambaConfig, Module, RwkvBlock, RwkvCache, RwkvConfig};
+use forja::nn::{Mamba, Mamba2, Mamba2Config, MambaCache, MambaConfig, Module, Rwkv7Block, Rwkv7Config, RwkvBlock, RwkvCache, RwkvConfig, scoped};
 use forja::{DType, Device, Rng, Status, Tensor, Tolerance, io};
 use std::collections::BTreeMap;
 
@@ -124,6 +124,56 @@ fn selective_scan_matches_pytorch() {
     }
 }
 
+/// Without gradients a device can do it in one pass: the values are those of the composition, also in parts.
+#[test]
+fn selective_scan_in_one_pass() {
+    let (cpu, mut rng) = (Device::cpu(), Rng::new(5));
+    for dev in devices() {
+        // Channels and states that fill neither the lanes nor the parts of the threads, and those of Mamba.
+        for [batch, time, dim, n] in [[1, 1, 1, 1], [2, 7, 5, 3], [1, 33, 65, 16], [3, 20, 130, 17], [1, 300, 256, 16], [1, 1, 1536, 16]] {
+            let mut normal = |shape: &[usize]| Tensor::randn(shape, &mut rng, &cpu).to_device(&dev);
+            let [u, z] = [0, 1].map(|_| normal(&[batch, time, dim]));
+            let [b, c] = [0, 1].map(|_| normal(&[batch, time, n]));
+            let (delta, a) = (normal(&[batch, time, dim]).softplus(), normal(&[dim, n]).softplus().mul_f64(-1.0));
+            let (d, state) = (normal(&[dim]), normal(&[batch, dim, n]));
+            let run = |u: &Tensor, from: usize, len: usize, state: Option<&Tensor>| {
+                let [u, delta, b, c, z] = [u, &delta, &b, &c, &z].map(|t| t.narrow(1, from, len));
+                Tensor::selective_scan(&u, &delta, &a, &b, &c, Some(&d), Some(&z), state)
+            };
+            let what = format!("{:?}", [batch, time, dim, n]);
+            for state in [None, Some(&state)] {
+                // A tensor that asks for a gradient has it from the composition.
+                let (want, want_last) = run(&u.requires_grad(), 0, time, state);
+                assert!(want.is_tracked());
+                let (y, last) = run(&u, 0, time, state);
+                // Up to 300 steps of a sum that forgets, each with a few roundings of 2^-24.
+                close(&format!("{what} y"), &y, &want.detach(), 5e-6);
+                close(&format!("{what} last"), &last, &want_last.detach(), 5e-6);
+                if time > 1 {
+                    let (y0, middle) = run(&u, 0, time / 2, state);
+                    let (y1, end) = run(&u, time / 2, time - time / 2, Some(&middle));
+                    close(&format!("{what} y in parts"), &Tensor::cat(&[&y0, &y1], 1), &y, 5e-6);
+                    close(&format!("{what} last in parts"), &end, &last, 5e-6);
+                }
+            }
+        }
+        // What is not finite stays in its channel, from its step on.
+        let ones = |shape: &[usize]| Tensor::ones(shape, &dev);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut u = vec![1.0; 5 * 70];
+            u[2 * 70 + 66] = bad;
+            let u = Tensor::from_vec(u, &[1, 5, 70], &dev);
+            let (delta, a) = (ones(&[1, 5, 70]), Tensor::full(-1.0, &[70, 16], &dev));
+            let run = |u: &Tensor| Tensor::selective_scan(u, &delta, &a, &ones(&[1, 5, 16]), &ones(&[1, 5, 16]), None, None, None);
+            let [got, want] = [run(&u).0, run(&u.requires_grad()).0.detach()].map(|y| y.to_vec());
+            for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(got.is_finite(), i % 70 != 66 || i / 70 < 2, "{bad} at {i}");
+                assert!(got == want || got.is_nan() && want.is_nan() || (got - want).abs() < 1e-4, "{bad} at {i}: {got} and {want}");
+            }
+        }
+    }
+}
+
 #[test]
 fn mamba_block_and_cache_match_pytorch() {
     let fx = fixtures();
@@ -176,6 +226,52 @@ fn mamba_block_and_cache_match_pytorch() {
             let part2 = mamba.step(&x.detach().narrow(1, 2, 4), &mut cache2);
             let chunked = Tensor::cat(&[&part1, &part2], 1);
             close("mamba.step_chunked", &chunked, &fx["mamba.y"], tol);
+        }
+    }
+}
+
+#[test]
+fn mamba2_and_cache_match_transformers() {
+    let fx = fixtures();
+    for dev in devices() {
+        let dtypes: &[DType] = if dev == Device::cpu() { &[DType::F64, DType::F32] } else { &[DType::F32] };
+        for (&dtype, (name, groups, bias)) in
+            dtypes.iter().flat_map(|d| [(d, ("mamba2", 1, false)), (d, ("mamba2_groups", 2, true))])
+        {
+            let tol = if dtype == DType::F64 { 1e-11 } else { 5e-6 };
+            let get = |what: &str| cast(&fx[&format!("{name}.{what}")], dtype, &dev);
+            let config = Mamba2Config { state: 3, conv: 3, head_dim: 4, groups, bias, conv_bias: !bias, chunk: 4, ..Mamba2Config::new(8) };
+            let mut mamba = Mamba2::new(&config, &mut Rng::new(0), &dev);
+            let params = mamba.params();
+            let prefix = format!("{name}.");
+            assert_eq!(params.len(), fx.keys().filter(|k| k.starts_with(&prefix) && k.ends_with("grad")).count() - 1);
+            for (key, p) in &params {
+                p.convert(dtype);
+                p.set(&get(key));
+            }
+            let x = get("x").requires_grad();
+            let y = mamba.forward(&x);
+            close(name, &y, &get("y"), tol);
+            let grads = (&y * &get("dy")).sum().backward();
+            close(&format!("{name}.x.grad"), grads.get(&x).unwrap(), &get("x.grad"), tol);
+            for (key, p) in &params {
+                let key = format!("{key}.grad");
+                close(&format!("{name}.{key}"), grads.get(&p.get()).unwrap(), &get(&key), tol);
+            }
+            // The length of the chunks does not change the result, nor does the state between calls.
+            mamba.chunk = 256;
+            close("whole", &mamba.forward(&x), &get("y"), tol);
+            for parts in [&[1; 10][..], &[2, 0, 7, 1]] {
+                let mut cache = MambaCache::new();
+                let mut at = 0;
+                let steps = parts.iter().map(|&n| {
+                    at += n;
+                    mamba.step(&x.detach().narrow(1, at - n, n), &mut cache)
+                });
+                let ys: Vec<Tensor> = steps.collect();
+                close("in parts", &Tensor::cat(&ys.iter().collect::<Vec<_>>(), 1), &get("y"), tol);
+                assert_eq!(cache.ssm_state.unwrap().shape(), [2, 4, 4, 3]);
+            }
         }
     }
 }
@@ -380,6 +476,75 @@ fn ssm_edge_cases_and_second_derivatives() {
             w_got[i]
         );
     }
+}
+
+/// Two blocks, because those after the first mix its values with theirs.
+#[test]
+fn rwkv7_blocks_match_the_graph_of_llama_cpp() {
+    let fx = fixtures();
+    for dev in devices() {
+        let dtypes: &[DType] = if dev == Device::cpu() { &[DType::F64, DType::F32] } else { &[DType::F32] };
+        for &dtype in dtypes {
+            let tol = if dtype == DType::F64 { 1e-11 } else { 1e-5 };
+            let get = |what: &str| cast(&fx[&format!("rwkv7.{what}")], dtype, &dev);
+            let config = Rwkv7Config { decay_rank: 2, rate_rank: 3, value_rank: 2, gate_rank: 4, ..Rwkv7Config::new(8, 2, 12) };
+            let blocks: Vec<_> = (0..2).map(|i| Rwkv7Block::new(&config, i == 0, &mut Rng::new(0), &dev)).collect();
+            let params: Vec<_> = blocks.iter().enumerate().flat_map(|(i, b)| scoped(i, b)).collect();
+            assert_eq!(params.len(), fx.keys().filter(|k| k.starts_with("rwkv7.") && k.ends_with("grad")).count() - 1);
+            for (key, p) in &params {
+                p.convert(dtype);
+                let value = get(key);
+                assert_eq!(p.get().shape(), value.shape(), "{key}");
+                p.set(&value);
+            }
+            let run = |x: &Tensor, caches: Option<&mut [RwkvCache; 2]>| {
+                let (mut x, mut first) = (x.clone(), None);
+                let mut caches = caches.map(|c| c.iter_mut());
+                for block in &blocks {
+                    x = block.forward_with(&x, &mut first, caches.as_mut().and_then(|c| c.next()));
+                }
+                x
+            };
+            let x = get("x").requires_grad();
+            let y = run(&x, None);
+            close("rwkv7.y", &y, &get("y"), tol);
+            let grads = (&y * &get("dy")).sum().backward();
+            close("rwkv7.x.grad", grads.get(&x).unwrap(), &get("x.grad"), tol);
+            for (key, p) in &params {
+                let key = format!("{key}.grad");
+                close(&key, grads.get(&p.get()).unwrap(), &get(&key), tol);
+            }
+            for parts in [&[1; 6][..], &[2, 0, 4]] {
+                let mut caches = [RwkvCache::new(), RwkvCache::new()];
+                let mut at = 0;
+                let steps = parts.iter().map(|&n| {
+                    at += n;
+                    run(&x.detach().narrow(1, at - n, n), Some(&mut caches))
+                });
+                let ys: Vec<Tensor> = steps.collect();
+                close("rwkv7 in parts", &Tensor::cat(&ys.iter().collect::<Vec<_>>(), 1), &get("y"), tol);
+            }
+            // A key of zeros has no direction: nothing is divided by zero, in the values or in the gradients.
+            let zeros = Tensor::zeros(&[1, 2, 8], &dev).to_dtype(dtype);
+            blocks[0].att.key.weight.set(&Tensor::zeros(&[8, 8], &dev).to_dtype(dtype));
+            let y = blocks[0].forward(&zeros);
+            let grads = y.sum().backward();
+            let grad = grads.get(&blocks[0].att.key.weight.get()).unwrap().to_vec_f64();
+            assert!(y.to_vec_f64().iter().chain(&grad).all(|v| v.is_finite()));
+        }
+    }
+}
+
+/// The ranks are those of the file of 0.1B published (size 768), and a block that is not the first says what it lacks.
+#[test]
+#[should_panic(expected = "the values of the first layer")]
+fn rwkv7_published_ranks_and_first_layer() {
+    let cpu = Device::cpu();
+    let block = Rwkv7Block::new(&Rwkv7Config::new(768, 12, 8), false, &mut Rng::new(0), &cpu);
+    let att = &block.att;
+    let shapes = [&att.w1, &att.a1, att.v1.as_ref().unwrap(), &att.g1].map(|p| p.get().shape()[1]);
+    assert_eq!(shapes, [64, 64, 32, 128]);
+    block.forward(&Tensor::zeros(&[1, 2, 768], &cpu));
 }
 
 /// Every layer of the block with an adapter: one position at a time gives what the whole sequence does.

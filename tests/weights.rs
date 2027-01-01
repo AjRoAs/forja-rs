@@ -926,6 +926,48 @@ fn mapped_weights_share_memory_and_survive_drop() {
     same(&s.tensor("flags").unwrap(), &flags, "mapped flags");
 }
 
+/// Parts of a tensor have its bytes, wherever they start, and stay in the file if it is mapped.
+#[test]
+fn a_part_of_a_tensor_is_as_it_is_stored() {
+    let cpu = Device::cpu();
+    let dir = Dir::new("parts");
+    let mut rng = Rng::new(7);
+    // Entries of 340, 54, 15 and 840 bytes: also those that are no whole words.
+    let (wide, odd) = (Tensor::randn(&[6, 5, 64], &mut rng, &cpu), Tensor::randn(&[6, 3, 32], &mut rng, &cpu));
+    let all: Tensors = [
+        ("q8", wide.to_dtype(DType::Q8_0)),
+        ("q4", odd.to_dtype(DType::Q4_0)),
+        ("f16", odd.narrow(2, 0, 5).to_dtype(DType::F16)),
+        ("f32", wide.clone()),
+    ]
+    .map(|(n, t)| (n.to_string(), t))
+    .into();
+    let path = dir.at("m.gguf");
+    gguf::save(&path, &BTreeMap::new(), &all).unwrap();
+    for dev in devices() {
+        let weights = Weights::open(&path).unwrap().to(&dev);
+        for (name, want) in &all {
+            let (t, bytes) = (weights.tensor(name).unwrap(), want.to_bytes());
+            let each = bytes.len() / 6;
+            for (at, len) in [(0, 1), (1, 1), (2, 3), (5, 1), (0, 6), (3, 0)] {
+                let part = t.narrow_stored(at, len);
+                let what = format!("{name}, {at}+{len} on {}", dev.name());
+                assert_eq!((part.dtype(), part.shape()[0], part.shape()[1..].to_vec()), (t.dtype(), len, t.shape()[1..].to_vec()), "{what}");
+                assert!(part.to_bytes() == bytes[at * each..][..len * each], "{what}");
+                let whole = len > 0 && (at * each).is_multiple_of(4) && (len * each).is_multiple_of(4);
+                assert_eq!(part.is_mapped(), t.is_mapped() && whole, "{what}");
+            }
+            // One entry, without its axis.
+            let one = t.narrow_stored(4, 1).squeeze(&[0]);
+            assert!(one.shape() == &t.shape()[1..] && one.dtype() == t.dtype() && one.to_bytes() == bytes[4 * each..][..each]);
+            assert_eq!(one.is_mapped(), t.is_mapped() && (4 * each).is_multiple_of(4) && each.is_multiple_of(4));
+        }
+    }
+    let x = forja::nn::Param::new(&wide);
+    let grads = x.get().narrow_stored(2, 1).sum().backward();
+    assert_eq!(grads.get(&x.get()).unwrap().sum().item(), 320.0);
+}
+
 #[cfg(windows)]
 fn private_bytes() -> u64 {
     #[repr(C)]

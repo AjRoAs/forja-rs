@@ -142,6 +142,7 @@ pub(crate) struct Rules {
 pub struct Server {
     rules: Rules,
     guarded: bool,
+    announced: bool,
 }
 
 impl Server {
@@ -171,6 +172,7 @@ impl Server {
                 watch: Box::new(|_| {}),
             },
             guarded: false,
+            announced: false,
         })
     }
 
@@ -229,6 +231,14 @@ impl Server {
         self
     }
 
+    /// Answers to programs of the local network that [look for servers](crate::discover), with the
+    /// address where it listens and nothing else: whoever wants to enter still has to know the token.
+    /// It takes the UDP port with the number of the TCP one. Only for IPv4.
+    pub fn announce(mut self) -> Server {
+        self.announced = true;
+        self
+    }
+
     /// Calls `f` with what happens, for a log. From the threads of the connections.
     pub fn watch(mut self, f: impl Fn(&Event) + Send + Sync + 'static) -> Server {
         self.rules.watch = Box::new(f);
@@ -256,6 +266,16 @@ impl Server {
             sessions: AtomicU64::new(0),
             open: Mutex::default(),
         });
+        let answering = match self.announced {
+            true => {
+                let own = state.clone();
+                let ended = move || {
+                    own.stopping.load(Ordering::Acquire) || own.draining.load(Ordering::Acquire)
+                };
+                Some(crate::discover::answer(address, ended)?)
+            }
+            false => None,
+        };
         let own = state.clone();
         let thread = std::thread::Builder::new()
             .name("forja-remote-listen".into())
@@ -264,6 +284,7 @@ impl Server {
             address,
             state,
             thread: Some(thread),
+            answering,
         })
     }
 }
@@ -295,6 +316,8 @@ pub struct Serving {
     address: SocketAddr,
     state: Arc<State>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// The one that answers to who looks for servers.
+    answering: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Serving {
@@ -352,6 +375,9 @@ impl Drop for Serving {
         }
         let woken = TcpStream::connect_timeout(&here, Duration::from_secs(1)).is_ok();
         if let Some(t) = self.thread.take().filter(|_| woken) {
+            let _ = t.join();
+        }
+        if let Some(t) = self.answering.take() {
             let _ = t.join();
         }
     }

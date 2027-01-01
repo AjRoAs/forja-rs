@@ -282,6 +282,9 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     fn gated_delta(&self, qkv: [&Buf; 3], gates: [&Buf; 2], state: &Buf, d: Delta) -> Option<Buf> {
         Cpu.gated_delta(qkv, gates, state, d)
     }
+    fn selective_scan(&self, udbc: [&Buf; 4], a: &Buf, state: &Buf, s: Selective) -> Option<Buf> {
+        Cpu.selective_scan(udbc, a, state, s)
+    }
     fn lstm_cell(&self, gates: &Buf, c: &Buf, peephole: Option<&Buf>, batch: usize, hidden: usize) -> Option<Buf> {
         Cpu.lstm_cell(gates, c, peephole, batch, hidden)
     }

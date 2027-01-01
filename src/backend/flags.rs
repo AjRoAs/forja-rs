@@ -4,6 +4,7 @@
 //! Parameters: elements, the strides of both sides (0 or 1), and the two tolerances of `Close`.
 
 use super::{Kernel, Wgsl};
+use crate::DType;
 #[allow(unused_imports)]
 use std::prelude::v1::*;
 use std::sync::{Arc, OnceLock};
@@ -135,6 +136,7 @@ KERNEL {name}(GLOBAL idx* o, GLOBAL const idx* a{b}, Params p) {{
 }}
 "
         );
+        all += &format!("{TO_BLOCKS_C}KERNEL {TO_BLOCKS}{TO_BLOCKS_BODY}");
         all += &format!(
             "KERNEL {BYTES_NOT}(GLOBAL idx* o, GLOBAL const idx* a, Params p) {{
     ITEM;
@@ -224,9 +226,109 @@ fn all() -> &'static [Kernel] {
                 functions: String::new(),
             }),
         });
+        all.push(Kernel {
+            name: TO_BLOCKS.into(),
+            cpu: Some(Arc::new(|x: &[&[u32]], _: &[u32], out: &mut [u32]| {
+                let x = bytemuck::cast_slice(&x[0][..out.len() / 17 * 64]);
+                bytemuck::cast_slice_mut(out).copy_from_slice(&crate::quant::quantize(DType::Q8_0, x, None));
+            })),
+            c: Some(source().into()),
+            ptx: Some(PTX.into()),
+            wgsl: Some(Wgsl {
+                output: "u32".into(),
+                inputs: vec!["u32".into()],
+                body: TO_BLOCKS_WGSL.into(),
+                functions: format!("{}{HALF_WGSL}", super::sequences::DIVIDE_WGSL),
+            }),
+        });
         all
     })
 }
+
+/// Floats as `Q8_0`, two blocks of 32 for each item: 17 words. The bytes are those of [`crate::quant`], but for
+/// blocks whose scale is 0 in `F16`: their codes are 0 here. Where `fma` rounds
+/// twice, as in llvmpipe, about one code in a million is the next one.
+const TO_BLOCKS: &str = "flag_to_blocks";
+const TO_BLOCKS_C: &str = "// `f16_from_bits` of kernels.c, of a number that is not negative.
+FN idx scale_bits(idx a) {
+    if (a >= 0x477FF000) return 0x7C00;
+    if (a < 0x33000000) return 0;
+    idx m = a - 0x38000000, shift = 13;
+    if (a < 0x38800000) {
+        m = (a & 0x7FFFFF) | 0x800000;
+        shift = 126 - (a >> 23);
+    }
+    idx kept = m >> shift, rest = m & ((1u << shift) - 1), tie = 1u << (shift - 1);
+    return kept + (rest > tie || (rest == tie && (kept & 1)));
+}
+";
+const TO_BLOCKS_BODY: &str = "(GLOBAL idx* o, GLOBAL const idx* a, Params p) {
+    idx i = GROUP_ID * GROUP + LOCAL_ID;
+    if (17 * i >= p.v[0]) return;
+    idx w[17];
+    for (int k = 0; k < 17; k++) w[k] = 0;
+    for (idx b = 0; b < 2; b++) {
+        GLOBAL const idx* x = a + 64 * i + 32 * b;
+        idx top = 0, at = 34 * b;
+        for (int e = 0; e < 32; e++) {
+            idx u = x[e] & 0x7FFFFFFFu;
+            if (u <= 0x7F800000u && u > top) top = u;
+        }
+        float scale = AS_FLOAT(top) / 127.0f;
+        idx half_ = scale_bits(AS_BITS(scale));
+        w[at / 4] |= half_ << 8 * (at % 4);
+        // The scale is infinite with an infinity, and then the values are NaN.
+        if (half_ == 0 || top == 0x7F800000u) continue;
+        float inverse = 1.0f / scale;
+        for (int e = 0; e < 32; e++) {
+            idx u = x[e];
+            if ((u & 0x7FFFFFFFu) > 0x7F800000u) continue;
+            float y = AS_FLOAT(u & 0x7FFFFFFFu) * inverse, whole = F(floor)(y);
+            idx code = (idx)whole + (y - whole >= 0.5f);
+            if (u >> 31) code = 0u - code;
+            idx to = at + 2 + e;
+            w[to / 4] |= (code & 255u) << 8 * (to % 4);
+        }
+    }
+    for (int k = 0; k < 17; k++) o[17 * i + k] = w[k];
+}
+";
+const HALF_WGSL: &str = "fn scale_bits(a: u32) -> u32 {
+    if (a >= 0x477ff000u) { return 0x7c00u; }
+    if (a < 0x33000000u) { return 0u; }
+    var m = a - 0x38000000u; var shift = 13u;
+    if (a < 0x38800000u) { m = (a & 0x7fffffu) | 0x800000u; shift = 126u - (a >> 23u); }
+    let kept = m >> shift; let rest = m & ((1u << shift) - 1u); let tie = 1u << (shift - 1u);
+    return kept + u32(rest > tie || (rest == tie && (kept & 1u) == 1u));
+}
+";
+const TO_BLOCKS_WGSL: &str = "if (17u * i >= p[1]) { return; }
+    var w: array<u32, 17>;
+    for (var b = 0u; b < 2u; b++) {
+        let first = 64u * i + 32u * b; let at = 34u * b;
+        var top = 0u;
+        for (var e = 0u; e < 32u; e++) {
+            let u = a[first + e] & 0x7fffffffu;
+            if (u <= 0x7f800000u) { top = max(top, u); }
+        }
+        // The scale is infinite with an infinity, and then the values are NaN.
+        let endless = top == 0x7f800000u;
+        let scale = divide(bitcast<f32>(select(top, 0u, endless)), 127.0);
+        let half = select(scale_bits(bitcast<u32>(scale)), 0x7c00u, endless);
+        w[at / 4u] |= half << (8u * (at % 4u));
+        if (half == 0u || endless) { continue; }
+        let inverse = divide(1.0, scale);
+        for (var e = 0u; e < 32u; e++) {
+            let u = a[first + e];
+            if ((u & 0x7fffffffu) > 0x7f800000u) { continue; }
+            let y = bitcast<f32>(u & 0x7fffffffu) * inverse; let whole = floor(y);
+            var code = u32(whole) + u32(y - whole >= 0.5);
+            if (u >> 31u == 1u) { code = 0u - code; }
+            let to = at + 2u + e;
+            w[to / 4u] |= (code & 255u) << (8u * (to % 4u));
+        }
+    }
+    for (var k = 0u; k < 17u; k++) { o[17u * i + k] = w[k]; }";
 
 /// `&`, `|` and `^` of the words of two buffers, and of one with the number in the only parameter.
 const BITS: [&str; 3] = ["&", "|", "^"];
@@ -244,6 +346,9 @@ pub(crate) fn bits_not() -> &'static Kernel {
 }
 pub(crate) fn to_floats() -> &'static Kernel {
     &all()[Test::ALL.len() + BITS.len() + 1]
+}
+pub(crate) fn to_blocks() -> &'static Kernel {
+    &all()[Test::ALL.len() + BITS.len() + 2]
 }
 pub(crate) fn kernel(t: Test) -> &'static Kernel {
     &all()[t as usize]
@@ -279,6 +384,9 @@ pub(crate) fn words_of(name: &str) -> Option<Words> {
 /// those that would end at once still take time to start. In C, and with `wgsl`.
 #[cfg(any(feature = "native", feature = "gpu"))]
 pub(crate) fn items(k: &Kernel, words: usize, wgsl: bool) -> Option<usize> {
+    if k.name == TO_BLOCKS {
+        return is_own(k).then_some(words / 17);
+    }
     is_own(k).then(|| if wgsl && Test::ALL.iter().any(|t| t.name() == k.name) { words } else { words.div_ceil(4) })
 }
 
@@ -287,6 +395,10 @@ pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> 
     if name == TO_FLOATS {
         let enough = inputs.len() == 1 && inputs[0] >= out.div_ceil(4);
         return Some(enough && params.is_empty() && out > 0 && out <= u32::MAX as usize - 4);
+    }
+    if name == TO_BLOCKS {
+        let enough = inputs.len() == 1 && out.is_multiple_of(17) && inputs[0] / 64 >= out / 17;
+        return Some(enough && params.is_empty() && out > 0 && out < 1 << 30);
     }
     if name.starts_with("flag_bits_") {
         let not = name == BYTES_NOT;

@@ -19,7 +19,7 @@ crate::config! {
     }
 }
 
-/// Recurrent state carried between calls to [`RwkvBlock::step`].
+/// Recurrent state carried between calls to [`RwkvBlock::step`] or [`Rwkv7Block::forward_with`](super::Rwkv7Block::forward_with).
 #[derive(Clone, Default)]
 pub struct RwkvCache {
     /// Last token input to `time_mix`, `[batch, 1, size]`.
@@ -44,7 +44,7 @@ impl RwkvCache {
 }
 
 /// Shifts `x` `[batch, time, size]` right by one step along `time`, prepending `prev` (or zeros).
-fn shift(x: &Tensor, prev: Option<&Tensor>) -> (Tensor, Tensor) {
+pub(super) fn shift(x: &Tensor, prev: Option<&Tensor>) -> (Tensor, Tensor) {
     let &[batch, time, size] = x.shape() else {
         panic!("RWKV expects [batch, time, size], got {:?}", x.shape());
     };
@@ -61,7 +61,7 @@ fn shift(x: &Tensor, prev: Option<&Tensor>) -> (Tensor, Tensor) {
     (shifted, last)
 }
 
-fn mix(x: &Tensor, shifted: &Tensor, weight: &Param) -> Tensor {
+pub(super) fn mix(x: &Tensor, shifted: &Tensor, weight: &Param) -> Tensor {
     let w = weight.get().reshape(&[1, 1, x.shape()[2]]);
     x + &(&(shifted - x) * &w)
 }

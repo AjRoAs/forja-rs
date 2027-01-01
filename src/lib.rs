@@ -111,6 +111,8 @@
 //! | ONNX models, and models as graphs | [`graph`] |
 //! | A model on several devices | [`placement`] to run it; [`parallel`], [`shard`] and [`process`] to train it |
 //! | How long each layer takes | [`profile`] |
+//! | How fast data moves between devices, and moving it faster | [`links`], [`stream`] |
+//! | What crosses between layers, and the best way to share them out | [`flow`] |
 //! | A kernel or an operation from outside | [`custom`] |
 //! | Another kind of hardware | [`backend::Backend`] |
 
@@ -141,10 +143,14 @@ pub mod distribution;
 mod dtype;
 mod failure;
 #[cfg(feature = "std")]
+pub mod flow;
+#[cfg(feature = "std")]
 pub mod graph;
 #[cfg(feature = "std")]
 mod hardware;
 pub mod io;
+#[cfg(feature = "std")]
+pub mod links;
 pub mod nn;
 pub mod optim;
 #[cfg(feature = "std")]
@@ -165,6 +171,8 @@ pub mod scheme;
 mod setup;
 #[cfg(feature = "std")]
 pub mod shard;
+#[cfg(feature = "std")]
+pub mod stream;
 mod tensor;
 
 pub use backend::cpu::set_cpu_cache;

@@ -1190,10 +1190,24 @@ KERNEL swiglu(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, Par
     o[i] = a[i] / (1.0f + F(exp)(-a[i])) * b[i];
 }
 
-// Four values of a cache in f16, or else in f32, from value `at`, a multiple of 4.
-INLINE float4 cached(const int F16, GLOBAL const ushort* b, idx at) {
-    if (!F16) return *(GLOBAL const float4*)((GLOBAL const float*)b + at);
+#define CACHE_F32 0
+#define CACHE_F16 1
+#define CACHE_Q8 2
+// Four values of a cache in one of those types, from value `at`, a multiple of 4.
+INLINE float4 cached(const int T, GLOBAL const ushort* b, idx at) {
+    if (T == CACHE_F32) return *(GLOBAL const float4*)((GLOBAL const float*)b + at);
     float4 y;
+    if (T == CACHE_Q8) {
+        // A block of 32 values: the scale in f16 and the codes.
+        b += at / 32 * 17;
+        float scale = f16_to_f32(b[0]);
+        idx c = b[1 + at % 32 / 2] | (idx)b[2 + at % 32 / 2] << 16;
+        y.x = scale * (float)((int)(c << 24) >> 24);
+        y.y = scale * (float)((int)(c << 16) >> 24);
+        y.z = scale * (float)((int)(c << 8) >> 24);
+        y.w = scale * (float)((int)c >> 24);
+        return y;
+    }
     y.x = f16_to_f32(b[at]);
     y.y = f16_to_f32(b[at + 1]);
     y.z = f16_to_f32(b[at + 2]);
@@ -1206,7 +1220,7 @@ INLINE float4 cached(const int F16, GLOBAL const ushort* b, idx at) {
 // score so far, so nothing is stored per key.
 //
 // `seen` rows of keys and values from `first` on, in values.
-INLINE void attend(const int F16, GLOBAL float* o, GLOBAL const float* q, GLOBAL const ushort* k,
+INLINE void attend(const int T, GLOBAL float* o, GLOBAL const float* q, GLOBAL const ushort* k,
                    GLOBAL const ushort* v, idx d, float scale, idx first, idx seen, LOCAL float* r, LOCAL float* w) {
     idx g = GROUP_ID, t = LOCAL_ID;
     idx quads = d / 4, lanes = GROUP / quads, col = t % quads, lane = t / quads;
@@ -1219,7 +1233,7 @@ INLINE void attend(const int F16, GLOBAL float* o, GLOBAL const float* q, GLOBAL
             idx at = first + (base + t) * d;
             s = 0.0f;
             for (idx j = 0; j < d; j += 4) {
-                float4 x = *(GLOBAL const float4*)(q + j), y = cached(F16, k, at + j);
+                float4 x = *(GLOBAL const float4*)(q + j), y = cached(T, k, at + j);
                 s = FMA(x.x, y.x, FMA(x.y, y.y, FMA(x.z, y.z, FMA(x.w, y.w, s))));
             }
             s *= scale;
@@ -1240,7 +1254,7 @@ INLINE void attend(const int F16, GLOBAL float* o, GLOBAL const float* q, GLOBAL
         idx count = seen - base < GROUP ? seen - base : GROUP;
         if (lane < lanes) {
             for (idx j = lane; j < count; j += lanes) {
-                float4 y = cached(F16, v, first + (base + j) * d + 4 * col);
+                float4 y = cached(T, v, first + (base + j) * d + 4 * col);
                 a0 = FMA(w[j], y.x, a0);
                 a1 = FMA(w[j], y.y, a1);
                 a2 = FMA(w[j], y.z, a2);
@@ -1269,32 +1283,34 @@ INLINE void attend(const int F16, GLOBAL float* o, GLOBAL const float* q, GLOBAL
     }
 }
 // v: heads, kv_heads, tq, tk, room, d, causal, scale
-#define ATTEND(name, F16) \
+#define ATTEND(name, T) \
 KERNEL name(GLOBAL float* o, GLOBAL const float* q, GLOBAL const ushort* k, GLOBAL const ushort* v, Params p) { \
     SHARED float r[GROUP]; \
     SHARED float w[4 * GROUP]; \
     idx g = GROUP_ID, heads = p.v[0], kv = p.v[1], tq = p.v[2], d = p.v[5]; \
     idx head = g / tq, seen = p.v[6] ? p.v[3] - tq + g % tq + 1 : p.v[3]; \
     idx first = (head / heads * kv + head % heads / (heads / kv)) * p.v[4] * d; \
-    attend(F16, o, q, k, v, d, AS_FLOAT(p.v[7]), first, seen, r, w); \
+    attend(T, o, q, k, v, d, AS_FLOAT(p.v[7]), first, seen, r, w); \
 }
-ATTEND(attend_f32, 0)
-ATTEND(attend_f16, 1)
+ATTEND(attend_f32, CACHE_F32)
+ATTEND(attend_f16, CACHE_F16)
+ATTEND(attend_q8, CACHE_Q8)
 
 // Each query with rows of its own: `at` says the first one and how many it sees.
 //
 // v: queries of a head, heads that share a key head, room, d, scale
-#define ATTEND_ROWS(name, F16) \
+#define ATTEND_ROWS(name, T) \
 KERNEL name(GLOBAL float* o, GLOBAL const float* q, GLOBAL const ushort* k, GLOBAL const ushort* v, \
             GLOBAL const idx* at, Params p) { \
     SHARED float r[GROUP]; \
     SHARED float w[4 * GROUP]; \
     idx g = GROUP_ID, n = p.v[0], d = p.v[3], i = g % n; \
     idx first = (g / n / p.v[1] * p.v[2] + at[2 * i]) * d; \
-    attend(F16, o, q, k, v, d, AS_FLOAT(p.v[4]), first, at[2 * i + 1], r, w); \
+    attend(T, o, q, k, v, d, AS_FLOAT(p.v[4]), first, at[2 * i + 1], r, w); \
 }
-ATTEND_ROWS(attend_rows_f32, 0)
-ATTEND_ROWS(attend_rows_f16, 1)
+ATTEND_ROWS(attend_rows_f32, CACHE_F32)
+ATTEND_ROWS(attend_rows_f16, CACHE_F16)
+ATTEND_ROWS(attend_rows_q8, CACHE_Q8)
 
 // Rows [heads, n, width] over the last one that each query of `attend_rows` sees.
 //

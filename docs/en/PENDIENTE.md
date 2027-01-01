@@ -108,6 +108,7 @@ When done, change the state in `src/device.rs` from `Untested` to `Tested` and u
      - Kernels with Arm's DSP instructions for 8-bit weights.
 6. **Missing layers:** see [COMPARATIVA.md](COMPARATIVA.md). Phase 2 is complete; of ONNX, text strings, `ImageDecoder` and whatever requires 64 bits are missing.
    - In `nn`, what is left without a fast path: attention with a mask (padding, window, `softcap`) is always composed, and `MultiHeadAttention` uses three separate projections. Recurrent layers with other activations or clipping do not use `lstm_cell`. The speed of the new layers has not been measured.
+   - `nn::LatentAttention`, `nn::Mamba2` and `Tensor::wkv7` have no kernel of their own and have not been measured, and they have only been tested on the CPU and on software Vulkan. `wkv7` goes position by position: a long sequence takes many launches on a GPU. None of them takes a padding mask.
    - `SyncBatchNorm` synchronizes statistics and gradients between processes and has been checked against a reference on CPU, including uneven batches and resuming; the GPU tests and the second derivatives are missing. All processes must run forward and backward in the same order. For uneven batches the loss has to be scaled before backward; the batch-size weighting of `Group::reduce` after backward is not enough.
 7. **Speed of the phase 2 operations** ([timings](COMPARATIVA.md#phase-2-operations-in-speech-models)). On CUDA they are level with PyTorch. What remains, on CPU, is GroupNorm (6 to 9 times). Of the FFTs, the recurrent layers, attention and the losses, against PyTorch's fastest mode (indicative measurements of 25-12-2026):
    - **Vulkan, short rows** (27-12-2026): a minimal operation with its read takes 0.024 ms through wgpu on the RTX and 0.008 through CUDA; on the Radeon 880M, 0.041 and 0.008 through HIP. With those extra 16 and 33 µs, PyTorch's time is not reached in the rows below even if the kernels take the same. In µs, forja / PyTorch / PyTorch plus that difference:
@@ -162,8 +163,10 @@ When done, change the state in `src/device.rs` from `Untested` to `Tested` and u
    - **Generation on CUDA:** it runs between 1.00 and 1.34 times the speed of llama.cpp, from 0.5B to 8B and with 1, 4 or 16 texts at once ([table](https://github.com/AjRoAs/inferllm-rs/blob/main/docs/RESULTADOS.md#sin-servidor)). Measuring whole models in formats other than `Q8_0` and `Q4_K_M` is still to be done.
    - **From how many rows the weights are unpacked:** a single limit per API for all formats and sizes. NVIDIA cards with tensor cores no longer unpack them on large matrices. On OpenCL it has only been measured on the RTX.
    - **Several sequences at once (`nn::KvPool`, done):** the score cap (Gemma 2) is composed sequence by sequence. The cache stretches do not shrink until it is emptied entirely or room is needed.
+   - **Cache in `Q8_0`:** it has to be tested and measured on a real GPU. It lacks the kernels that join a whole step in one launch (`attend_step`) and those of prompts with tensor cores: with it, each layer takes more launches.
    - **WebGL:** it has none of the new kernels, and the whole cache is copied on every token.
    - **Sliding window and score cap (Gemma 2 and 3):** `KvCache::attention_with` uses the composition of operations, not the one-pass attention, when the window trims or there is a cap. The cache keeps all positions, including those the window no longer reaches.
+   - **Attention sinks (gpt-oss):** `nn::attention_with_sinks`, also in `KvCache` and `KvPool`, is always the composition of operations and copies the cache in each step. There is no kernel with them.
 12. **Parity with Burn.** [PARIDAD-BURN.md](PARIDAD-BURN.md) lists each Burn function and its state in forja-rs. What is missing, by groups, is in [PARIDAD-PENDIENTE.md](../PARIDAD-PENDIENTE.md). The gaps of a card: `python scripts/burn_parity.py --card ID`. These came out of the inventory and were not written down:
    - **`burn-forja`, the backend for Burn programs** ([guide](MIGRAR-DE-BURN.md)):
      - Move to stable Burn 0.23 when it comes out. Today it requires exactly 0.23.0-pre.4: 0.22.1 does not allow outside backends.
@@ -250,6 +253,7 @@ Detail in its [README](../../crates/forja-remote/README.md#what-is-missing).
 - **Untested:** two machines with a real network, a server on Windows or macOS, and the NPUs.
 - **Encryption:** there is none; an SSH tunnel, a VPN or a proxy with TLS is needed.
 - **Measure when idle**, and against `burn-remote`.
+- **`Cluster`, `discover` and `group`:** tested on one machine. Missing: a real network. `Flow::measure` does not see a transposition that the CPU of another machine leaves for later. A split among the processes of a `Group` does not come from `Flow::best`, which shares out among devices of one program.
 
 ## Weight loading: what is not read
 

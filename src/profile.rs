@@ -110,6 +110,12 @@ impl Mark {
     }
 }
 
+/// Whether a [`Profile`] runs in this thread.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn running() -> bool {
+    HERE.get().is_some()
+}
+
 /// The address of the clock that a session listens to: 0 for the host.
 pub(crate) fn address<T: ?Sized>(clock: &T) -> usize {
     std::ptr::from_ref(clock).cast::<()>() as usize

@@ -149,6 +149,13 @@ pub(crate) fn is_mapped(b: &Buf) -> bool {
     b.is::<Mapped>()
 }
 
+/// The file that a buffer is a part of, and which part, in bytes.
+#[cfg(feature = "std")]
+pub(crate) fn mapped(b: &Buf) -> Option<(&Arc<crate::io::Mapping>, std::ops::Range<usize>)> {
+    let m = b.downcast_ref::<Mapped>()?;
+    Some((&m.map, m.offset..m.offset + m.words * 4))
+}
+
 pub(crate) fn buf(data: Vec<f32>) -> Buf {
     Arc::new(Data {
         values: data,
@@ -719,12 +726,15 @@ impl<T: Pod> Aligned<T> {
 }
 impl<T: Pod> std::ops::Deref for Aligned<T> {
     type Target = [T];
+    // Kernels ask for it in their innermost loops, where a call also saves every register.
+    #[inline(always)]
     fn deref(&self) -> &[T] {
         // SAFETY: `len` values fit in the lines, which are initialized, and any bytes are a `T`.
         unsafe { std::slice::from_raw_parts(self.lines.as_ptr().cast(), self.len) }
     }
 }
 impl<T: Pod> std::ops::DerefMut for Aligned<T> {
+    #[inline(always)]
     fn deref_mut(&mut self) -> &mut [T] {
         // SAFETY: as above.
         unsafe { std::slice::from_raw_parts_mut(self.lines.as_mut_ptr().cast(), self.len) }
@@ -739,6 +749,7 @@ pub(super) struct Ptr<T = f32>(pub *mut T);
 unsafe impl<T: Send> Send for Ptr<T> {}
 unsafe impl<T: Send> Sync for Ptr<T> {}
 impl<T> Ptr<T> {
+    #[inline(always)]
     pub fn get(&self) -> *mut T {
         self.0
     }
@@ -1156,10 +1167,45 @@ fn linux_memory() -> Option<crate::DeviceMemory> {
         let line = text.lines().find_map(|l| l.strip_prefix(key))?;
         Some(line.split_whitespace().next()?.parse::<u64>().ok()? << 10)
     };
-    Some(crate::DeviceMemory {
-        total: read("MemTotal:")?,
-        free: read("MemAvailable:")?,
-    })
+    let (mut total, mut free) = (read("MemTotal:")?, read("MemAvailable:")?);
+    let groups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    for (limit, left) in group_limits(&groups, std::path::Path::new("/sys/fs/cgroup")) {
+        (total, free) = (total.min(limit), free.min(left));
+    }
+    Some(crate::DeviceMemory { total, free })
+}
+
+/// What containers and services let this process use: for each limit on its groups, the bytes and how many are left. The
+/// files in the page cache count as free, as in `MemAvailable`. `groups` is `/proc/self/cgroup` and `root` where the
+/// groups are mounted.
+#[cfg(all(feature = "std", not(windows)))]
+fn group_limits(groups: &str, root: &std::path::Path) -> Vec<(u64, u64)> {
+    let mut found = Vec::new();
+    for line in groups.lines() {
+        let mut parts = line.splitn(3, ':').skip(1);
+        let (Some(kind), Some(path)) = (parts.next(), parts.next()) else { continue };
+        // The names of the second version, whose groups have no kind, and those of the first one.
+        let (root, limit, used, cached) = match kind {
+            "" => (root.to_path_buf(), "memory.max", "memory.current", ["active_file ", "inactive_file "]),
+            k if k.split(',').any(|k| k == "memory") => {
+                let names = ["total_active_file ", "total_inactive_file "];
+                (root.join("memory"), "memory.limit_in_bytes", "memory.usage_in_bytes", names)
+            }
+            _ => continue,
+        };
+        // Inside a container the path may be that of the host, which is not there: then the root is its own group.
+        let own = root.join(path.trim_start_matches('/'));
+        for dir in own.ancestors().take_while(|dir| dir.starts_with(&root)) {
+            let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
+            let number = |name: &str| read(name)?.trim().parse::<u64>().ok();
+            let (Some(limit), Some(used)) = (number(limit), number(used)) else { continue };
+            let stat = read("memory.stat").unwrap_or_default();
+            let value = |key: &str| stat.lines().find_map(|l| l.strip_prefix(key)?.trim().parse::<u64>().ok());
+            let cached: u64 = cached.iter().filter_map(|key| value(key)).sum();
+            found.push((limit, limit.saturating_sub(used.saturating_sub(cached))));
+        }
+    }
+    found
 }
 
 #[cfg(all(feature = "std", windows))]
@@ -1813,6 +1859,10 @@ impl Backend for Cpu {
         sequence::attention(q, k, v, a)
     }
 
+    fn attends_blocks(&self, dtype: DType) -> bool {
+        dtype == DType::Q8_0
+    }
+
     fn attention_rows(&self, q: &Buf, k: &Buf, v: &Buf, at: &Buf, a: &RowAttention) -> Option<Buf> {
         let _span = host("attention_rows");
         Some(sequence::attention_rows(q, k, v, view(at), a))
@@ -1849,6 +1899,11 @@ impl Backend for Cpu {
     fn gated_delta(&self, qkv: [&Buf; 3], gates: [&Buf; 2], state: &Buf, d: Delta) -> Option<Buf> {
         let _span = host("gated_delta");
         Some(sequence::gated_delta(qkv.map(data), gates.map(data), data(state), d))
+    }
+
+    fn selective_scan(&self, udbc: [&Buf; 4], a: &Buf, state: &Buf, s: Selective) -> Option<Buf> {
+        let _span = host("selective_scan");
+        Some(sequence::selective_scan(udbc.map(data), data(a), data(state), s))
     }
 
     fn softmax(&self, a: &Buf, outer: usize, n: usize, inner: usize, log: bool) -> Option<Buf> {
@@ -2157,5 +2212,33 @@ impl Backend for Cpu {
             }
         });
         Some(buf(out))
+    }
+}
+
+#[cfg(all(test, feature = "std", not(windows)))]
+mod tests {
+    use super::group_limits;
+
+    #[test]
+    fn the_limits_of_the_groups_count() {
+        let root = std::env::temp_dir().join(format!("forja-groups-{}", std::process::id()));
+        let write = |dir: &str, name: &str, text: &str| {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join(name), text).unwrap();
+        };
+        // The second version: the group and the ones above it have limits, or none.
+        write("a/b", "memory.max", "1000\n");
+        write("a/b", "memory.current", "700\n");
+        write("a/b", "memory.stat", "anon 100\ninactive_file 400\nactive_file 200\n");
+        write("a", "memory.max", "max\n");
+        write("a", "memory.current", "900\n");
+        assert_eq!(group_limits("0::/a/b\n", &root), [(1000, 900)]);
+        assert_eq!(group_limits("0::/a\n", &root), []);
+        // The first one, seen from inside a container, whose own group is the root.
+        write("memory", "memory.limit_in_bytes", "500\n");
+        write("memory", "memory.usage_in_bytes", "450\n");
+        write("memory", "memory.stat", "total_active_file 50\ntotal_inactive_file 60\n");
+        assert_eq!(group_limits("5:cpu,memory:/docker/0123\n4:pids:/x\n0::/\n", &root), [(500, 160)]);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

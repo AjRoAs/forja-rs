@@ -70,6 +70,8 @@ messages! {
         53 Aggregate { s: Aggregate }
         /// Rows, and then the scale and the shift if there are.
         54 NormRows { kind: NormKind, ty: DType, rows: usize, n: usize, eps: f32, scale: bool, shift: bool, weights: DType }
+        /// The input, the steps, what enters the state, what leaves it, the decay and the state.
+        55 SelectiveScan { s: Selective }
     }
 }
 

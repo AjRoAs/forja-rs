@@ -253,7 +253,7 @@ pub fn no_grad<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// Gives a new thread the modes of this one: [`no_grad`] and [`autocast::autocast`].
-pub(crate) fn inherit_modes() -> impl FnOnce() + Send {
+pub(crate) fn inherit_modes() -> impl Fn() + Send + Sync {
     let (no_grad, products) = (NO_GRAD.get(), autocast::mode());
     move || {
         NO_GRAD.set(no_grad);
@@ -491,6 +491,11 @@ impl Tensor {
     #[cfg(feature = "std")]
     pub fn is_mapped(&self) -> bool {
         crate::backend::cpu::is_mapped(&self.0.buf)
+    }
+    /// The mapped file that the values are in, and which bytes of it.
+    #[cfg(feature = "std")]
+    pub(crate) fn mapped(&self) -> Option<(&Arc<crate::io::Mapping>, std::ops::Range<usize>)> {
+        crate::backend::cpu::mapped(&self.0.buf)
     }
     /// [`Tensor::from_bytes`] of what `fill` writes, given where each piece starts: for files, which then go to
     /// the device without another copy in between.

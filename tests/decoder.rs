@@ -525,6 +525,95 @@ fn a_cache_goes_to_the_host_and_back() {
     }
 }
 
+/// A cache in `Q8_0` gives the attention over the rounded keys and values, alone and in a pool, and is cut and joined
+/// without rounding again.
+#[test]
+fn a_cache_in_blocks_of_8_bits() {
+    let cpu = Device::cpu();
+    let causal = AttentionOptions::causal();
+    let all = [causal, AttentionOptions { window: Some(20), ..causal }, AttentionOptions { softcap: Some(5.0), ..causal }];
+    for (o, dev) in all.into_iter().flat_map(|o| devices().into_iter().map(move |d| (o, d))) {
+        let mut rng = Rng::new(8);
+        let mut rows = |heads: usize, n: usize| Tensor::randn(&[1, heads, n, 64], &mut rng, &cpu).to_device(&dev);
+        // As the device rounds them.
+        let rounded = |t: &Tensor| {
+            let stored = KvCache::with_dtype(DType::Q8_0).append(t, t).0;
+            Tensor::from_vec(stored.to_vec(), t.shape(), &dev)
+        };
+        let (mut blocks, mut open) = (KvCache::with_dtype(DType::Q8_0), KvCache::new());
+        let bits = |c: &KvCache| c.get().map(|(k, v)| [k.to_vec(), v.to_vec()]).unwrap();
+        for n in [90, 1, 2, 1, 40, 1] {
+            let (q, k, v) = (rows(4, n), rows(2, n), rows(2, n));
+            let got = blocks.attention_with(&q, &k, &v, &o);
+            let want = open.attention_with(&q, &rounded(&k), &rounded(&v), &o);
+            let e = error(&got.to_vec(), &want.to_vec());
+            assert!(e < 3e-6, "{o:?} on {}, {n}: {e}", dev.name());
+            assert!(bits(&blocks) == bits(&open));
+        }
+        assert_eq!((blocks.len(), blocks.bytes()), (135, 2 * 2 * 135 * 68));
+        assert_eq!(blocks.get().unwrap().0.dtype(), DType::Q8_0);
+
+        let cut = |c: &KvCache| KvCache::cat(&[&c.narrow(0, 30), &c.narrow(50, 80), &KvCache::new()]);
+        let (mut a, mut b) = (cut(&blocks), cut(&open));
+        assert!((a.len(), a.dtype) == (110, Some(DType::Q8_0)) && bits(&a) == bits(&b));
+        assert!(bits(&a.to_device(&cpu)) == bits(&b));
+
+        let mut pools = [&blocks, &open].map(|c| {
+            let mut pool = KvPool::new();
+            let ids = [pool.insert(std::slice::from_ref(c)), pool.insert(&[cut(c)])];
+            (pool, ids)
+        });
+        for _ in 0..40 {
+            let (q, k, v) = (rows(4, 2), rows(2, 2), rows(2, 2));
+            let [got, want] = [0, 1].map(|i| {
+                let (pool, ids) = &mut pools[i];
+                let mut step = pool.step(ids);
+                let (k, v) = if i == 0 { (k.clone(), v.clone()) } else { (rounded(&k), rounded(&v)) };
+                pool.attention(0, &mut step, &q, &k, &v, &o).to_vec()
+            });
+            let e = error(&got, &want);
+            assert!(e < 3e-6, "{o:?} in a pool on {}: {e}", dev.name());
+        }
+        let (k, v) = (rows(2, 1), rows(2, 1));
+        a.append(&k, &v);
+        b.append(&rounded(&k), &rounded(&v));
+        assert!(bits(&a) == bits(&b));
+    }
+}
+
+/// The device rounds to `Q8_0` as the CPU, with numbers that have no code, halves, and scales at both ends of `F16`.
+#[test]
+fn a_cache_in_blocks_has_the_bytes_of_quantizing() {
+    let mut rng = Rng::new(9);
+    let mut all = Tensor::randn(&[80 * 64], &mut rng, &Device::cpu()).to_vec();
+    for (i, block) in all.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+        match i {
+            0 => block.fill(0.0),
+            1 => block.fill(-0.0),
+            2 => block[3] = f32::NAN,
+            3 => block[31] = f32::INFINITY,
+            4 => (block[0], block[7]) = (f32::NEG_INFINITY, f32::NAN),
+            5 => block.fill(f32::NAN),
+            // Halves, which go away from 0.
+            6..20 => (0..32).for_each(|e| block[e] = [127.0, (e as f32 - 16.0) * (i as f32 - 6.0) + 0.5][(e > 0) as usize] * 0.25),
+            20..60 => block.iter_mut().for_each(|x| *x *= 2f32.powi(i as i32 - 38)),
+            60 => block.iter_mut().for_each(|x| *x *= 1e8),
+            _ => {}
+        }
+    }
+    let x = Tensor::from_vec(all, &[1, 2, 40, 64], &Device::cpu());
+    let want = x.to_dtype(DType::Q8_0).to_bytes();
+    for dev in devices() {
+        let mut cache = KvCache::with_dtype(DType::Q8_0);
+        let (k, v) = cache.append(&x.to_device(&dev), &x.to_device(&dev));
+        for got in [k, v].map(|t| t.to_bytes()) {
+            for (i, (got, want)) in got.as_chunks::<34>().0.iter().zip(want.as_chunks::<34>().0).enumerate() {
+                assert_eq!(got, want, "block {i} on {}", dev.name());
+            }
+        }
+    }
+}
+
 /// Several positions of a sequence in a step of a pool are those of as many steps, also when they need more room.
 #[test]
 fn several_positions_in_a_step_are_those_of_several_steps() {

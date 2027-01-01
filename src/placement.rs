@@ -14,6 +14,7 @@
 //! [`Setup::part`]: crate::Setup::part
 
 use crate::io::Weights;
+use crate::links::wake;
 use crate::{Device, DeviceKind, Error, Result, Tensor, no_grad};
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -57,6 +58,21 @@ impl From<&Device> for Devices {
 }
 
 impl Devices {
+    /// The devices in the order they are filled, each with the number of blocks that goes there or
+    /// `None` for as many as fit. An error without devices, or if one is twice.
+    pub fn new(list: impl IntoIterator<Item = (Device, Option<usize>)>) -> Result<Devices> {
+        let list: Vec<_> = list.into_iter().collect();
+        if list.is_empty() {
+            return Err(bad("no devices for the model".into()));
+        }
+        for (i, (device, _)) in list.iter().enumerate() {
+            if list[..i].iter().any(|(d, _)| d == device) {
+                return Err(bad(format!("{} is twice among the devices", device.name())));
+            }
+        }
+        Ok(Devices { list, auto: false })
+    }
+
     /// Reads the text and opens the devices.
     pub fn parse(text: &str) -> Result<Devices> {
         if text == "auto" {
@@ -139,13 +155,17 @@ impl Devices {
 fn product_time(device: &Device) -> f64 {
     no_grad(|| {
         let a = Tensor::ones(&[1024, 1024], device);
-        shortest(3, || {
+        let run = || {
             let mut x = a.clone();
             for _ in 0..4 {
                 x = x.matmul(&a) * (1.0 / 1024.0);
             }
             x.narrow(0, 0, 1).to_vec();
-        })
+        };
+        // After the first run, which compiles: the device may rest meanwhile. Without room to wake it, it is timed as it is.
+        run();
+        let _ = wake(&[device]);
+        shortest(3, run)
     })
 }
 
@@ -183,6 +203,10 @@ pub struct Blocks {
     work: usize,
     /// Tensors of the size of each weight, itself included.
     copies: usize,
+    /// The weights of a block that can stay on the CPU, by their names inside of it.
+    apart: Option<fn(&str) -> bool>,
+    /// In how many blocks, the first ones. `None` for as few as possible.
+    apart_blocks: Option<usize>,
 }
 
 impl Blocks {
@@ -195,7 +219,20 @@ impl Blocks {
             state: Vec::new(),
             work: 512 << 20,
             copies: 1,
+            apart: None,
+            apart_blocks: None,
         }
+    }
+    /// The weights of a block that compute on the CPU from their file or its memory while the rest of the block is on
+    /// another device, such as the experts of which each token uses a few. `which` gets the name without the prefix, the
+    /// number and the dot.
+    ///
+    /// They leave the first `blocks` blocks or, with `None` and devices like `cuda:0+cpu`, only as many as needed for all the
+    /// rest to fit in the ones before the CPU. The block has to take its state there and back: [`Placement::device_of`]
+    /// tells where each weight is, and [`Placement::block`] where the rest of the block is.
+    pub fn apart(mut self, which: fn(&str) -> bool, blocks: Option<usize>) -> Blocks {
+        (self.apart, self.apart_blocks) = (Some(which), blocks);
+        self
     }
     /// How the names of the weights used after the blocks start. All others are used before them.
     pub fn output<S: Into<String>>(mut self, prefixes: impl IntoIterator<Item = S>) -> Blocks {
@@ -238,7 +275,14 @@ impl Blocks {
         }
     }
 
-    fn sizes(&self, weights: &Weights) -> Result<Sizes> {
+    /// Whether a weight is one of those of [`Blocks::apart`], in the first `blocks` blocks.
+    fn is_apart(&self, name: &str, blocks: usize) -> bool {
+        let inside = || name.strip_prefix(&self.prefix)?.split_once('.').map(|(_, rest)| rest);
+        matches!(self.part(name), Part::Block(i) if i < blocks) && self.apart.zip(inside()).is_some_and(|(which, n)| which(n))
+    }
+
+    /// Without the weights that are apart in the first `apart` blocks.
+    fn sizes(&self, weights: &Weights, apart: usize) -> Result<Sizes> {
         let mut s = Sizes::default();
         let count = weights.names().count();
         for name in weights.names() {
@@ -258,7 +302,9 @@ impl Blocks {
                     &mut s.blocks[i]
                 }
             };
-            (0..self.copies).for_each(|_| slot.add(size));
+            if !self.is_apart(name, apart) {
+                (0..self.copies).for_each(|_| slot.add(size));
+            }
         }
         if s.blocks.is_empty() {
             return Err(Error::Format(format!(
@@ -310,6 +356,10 @@ impl Size {
     pub fn add(&mut self, other: Size) {
         self.host += other.host;
         self.gpu += other.gpu;
+    }
+    /// What it takes on any device.
+    pub fn largest(self) -> usize {
+        self.host.max(self.gpu)
     }
 }
 
@@ -401,6 +451,8 @@ pub struct Placement {
     input: Device,
     blocks: Vec<Device>,
     output: Device,
+    /// How many of the first blocks have some weights on the CPU.
+    apart: usize,
 }
 
 impl Placement {
@@ -430,11 +482,19 @@ impl Placement {
     }
     /// Where a weight goes, by its name.
     pub fn device_of(&self, name: &str) -> &Device {
+        if self.model.is_apart(name, self.apart) {
+            static CPU: std::sync::OnceLock<Device> = std::sync::OnceLock::new();
+            return CPU.get_or_init(Device::cpu);
+        }
         match self.model.part(name) {
             Part::Input => &self.input,
             Part::Output => &self.output,
             Part::Block(i) => self.blocks.get(i).unwrap_or(&self.output),
         }
+    }
+    /// How many of the first blocks have the weights of [`Blocks::apart`] on the CPU.
+    pub fn apart(&self) -> usize {
+        self.apart
     }
     /// The runs of neighbouring blocks on one device, in the order they compute.
     pub fn runs(&self) -> Vec<(Device, Range<usize>)> {
@@ -456,8 +516,13 @@ impl Placement {
 /// `input and blocks 0-15 on CPU; blocks 16-35 and output on RTX`.
 impl std::fmt::Display for Placement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let apart = match self.apart {
+            0 => String::new(),
+            1 => format!("; part of block 0 on {}", Device::cpu().name()),
+            n => format!("; part of blocks 0-{} on {}", n - 1, Device::cpu().name()),
+        };
         if self.is_single() {
-            return f.write_str(&self.output.name());
+            return write!(f, "{}{apart}", self.output.name());
         }
         let mut parts: Vec<(Device, String)> = vec![(self.input.clone(), "input".into())];
         let runs = self.runs().into_iter().map(|(d, r)| match r.len() {
@@ -474,14 +539,14 @@ impl std::fmt::Display for Placement {
             .iter()
             .map(|(d, what)| format!("{what} on {}", d.name()))
             .collect();
-        f.write_str(&parts.join("; "))
+        write!(f, "{}{apart}", parts.join("; "))
     }
 }
 
 /// What a device offers to [`fill`] and [`rank`].
 #[derive(Clone, Debug)]
 pub(crate) struct Seat {
-    /// The bytes free, if known.
+    /// The bytes free, if known. A CPU without a number takes all that is left, whatever the others use of its memory.
     pub room: Option<usize>,
     /// Uses the memory of the host, which such devices share.
     pub host: bool,
@@ -573,10 +638,11 @@ pub(crate) fn fill(s: &Sizes, seats: &[Seat]) -> std::result::Result<Seating, (u
         let mut own = seat.room.map(|room| room.saturating_sub(s.work));
         let mut takes = |bytes: usize| {
             let fits = |left: Option<usize>| left.is_none_or(|left| bytes <= left);
-            let ok = fits(own) && (!seat.host || fits(host));
+            let counted = seat.host && seat.room.is_some();
+            let ok = fits(own) && (!counted || fits(host));
             if ok {
                 own = own.map(|left| left - bytes);
-                if seat.host {
+                if counted {
                     host = host.map(|left| left - bytes);
                 }
             }
@@ -734,16 +800,20 @@ pub(crate) fn place(
 ) -> Result<(Weights, Placement)> {
     let list: Vec<Device> = devices.iter().cloned().collect();
     let mut measured = Vec::new();
+    let count = model.sizes(&weights, 0)?.blocks.len();
+    let mut apart = model.apart_blocks.unwrap_or(0).min(count);
     let seating = if let [_] = list[..] {
-        let n = model.sizes(&weights)?.blocks.len();
+        let n = count;
         Seating {
             input: 0,
             blocks: vec![0; n],
             output: 0,
         }
     } else {
-        let sizes = model.sizes(&weights)?;
-        let seats = seats(devices);
+        let mut sizes = model.sizes(&weights, apart)?;
+        let mut seats = seats(devices);
+        // Weights that the CPU reads from their file need no memory: what does not fit is read again in every pass.
+        let endless = weights.is_mapped() && model.copies == 1 && list.last() == Some(&Device::cpu());
         if devices.auto {
             let mut usable = Vec::new();
             let (mut block, mut copy) = (Vec::new(), Vec::new());
@@ -770,13 +840,31 @@ pub(crate) fn place(
             // The buffers of the measurements, on devices that may not be chosen.
             list.iter().try_for_each(Device::release_memory)?;
             let of: Vec<Seat> = usable.iter().map(|&i| seats[i].clone()).collect();
-            let t = choose(&sizes, &of, &block, &copy).ok_or_else(|| no_room(&sizes))?;
+            let more = || {
+                let last = of.len().checked_sub(1).filter(|&i| endless && usable[i] + 1 == list.len())?;
+                let mut of = of.clone();
+                of[last].room = None;
+                choose(&sizes, &of, &block, &copy)
+            };
+            let t = choose(&sizes, &of, &block, &copy).or_else(more).ok_or_else(|| no_room(&sizes))?;
             Seating {
                 input: usable[t.input],
                 blocks: t.blocks.iter().map(|&i| usable[i]).collect(),
                 output: usable[t.output],
             }
         } else {
+            if endless {
+                seats[list.len() - 1].room = None;
+            }
+            let (cpu, rest) = seats.split_last().unwrap();
+            let free = seats.iter().all(|s| s.count.is_none()) && rest.iter().all(|s| s.room.is_some());
+            if model.apart.is_some() && model.apart_blocks.is_none() && free && cpu.host && list.last() == Some(&Device::cpu()) {
+                // One more block at a time, until the rest fits without the CPU. If not even then, whole blocks go there too.
+                while apart < count && fill(&sizes, rest).is_err() {
+                    apart += 1;
+                    sizes = model.sizes(&weights, apart)?;
+                }
+            }
             as_told(&sizes, devices, &seats)?
         }
     };
@@ -786,7 +874,16 @@ pub(crate) fn place(
         input: list[seating.input].clone(),
         blocks: seating.blocks.iter().map(|&i| list[i].clone()).collect(),
         output: list[seating.output].clone(),
+        // On the CPU they are with the rest of their block.
+        apart: if list.iter().all(|d| *d == Device::cpu()) { 0 } else { apart },
     };
+    // What is apart is not in the sizes: if it is copied, it has to fit too.
+    let copied = weights.names().filter(|n| !weights.is_mapped() && model.is_apart(n, placement.apart));
+    let copied: usize = copied.filter_map(|n| weights.bytes(n)).sum();
+    if let Some(m) = Device::cpu().free_memory().filter(|m| (m.free as usize) < copied) {
+        let gib = |bytes: usize| bytes as f64 / GIB;
+        return Err(bad(format!("{:.2} GiB of weights stay on the CPU, which has {:.2} free", gib(copied), gib(m.free as usize))));
+    }
     Ok((
         weights.to(devices.main()).place(placement.clone()),
         placement,
@@ -803,10 +900,13 @@ fn measure(
     const REPEAT: usize = 8;
     let mut block = load(weights)?;
     let host = Tensor::full(0.01, state, &Device::cpu());
+    let x = host.to_device(device);
+    // As in `product_time`.
+    block(&x).to_vec();
+    let _ = wake(&[device]);
     let copy = shortest(8, || {
         host.to_device(device).to_vec();
     });
-    let x = host.to_device(device);
     // Reading the result waits for the device and copies, whatever the number of blocks: the
     // difference between many and one leaves it out.
     let mut time = |count: usize| {
@@ -907,8 +1007,8 @@ mod tests {
         let file = crate::io::to_bytes(&all).unwrap();
         let weights = Weights::from_bytes(file).unwrap();
         let blocks = Blocks::new("h.").output(["head"]).tied("table");
-        let one = blocks.sizes(&weights).unwrap();
-        let s = blocks.training(2).sizes(&weights).unwrap();
+        let one = blocks.sizes(&weights, 0).unwrap();
+        let s = blocks.training(2).sizes(&weights, 0).unwrap();
         assert_eq!(one.blocks[1].host, 4096);
         // The table is used at both ends.
         assert_eq!((s.input.host, &s.shared[0].parts[..]), (0, &[0, 3][..]));
@@ -1016,7 +1116,10 @@ mod tests {
         };
         // 40 bytes free after what is kept: 20 for the first and 20 for the second.
         assert!(fill(&s, &[shared.clone(), cpu(45)]).is_ok());
-        assert!(fill(&s, &[shared, cpu(44)]).is_err());
+        assert!(fill(&s, &[shared.clone(), cpu(44)]).is_err());
+        // What the CPU reads from a file takes no memory, but the first one still has the same.
+        let t = fill(&s, &[shared, Seat { room: None, ..cpu(0) }]).unwrap();
+        assert_eq!((&t.blocks[..], t.input), (&[1, 1, 0, 0][..], 1));
     }
 
     #[test]

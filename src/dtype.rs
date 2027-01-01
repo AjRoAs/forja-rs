@@ -171,10 +171,12 @@ impl DType {
         )
     }
     /// Stored in blocks with scales.
+    #[inline]
     pub fn is_quantized(self) -> bool {
         self.bits().is_none()
     }
     /// The quantized types whose codes come from a grid: `IQ1_*`, `IQ2_*` and `IQ3_*`.
+    #[inline]
     pub fn is_grid(self) -> bool {
         use DType::*;
         matches!(
@@ -201,6 +203,7 @@ impl DType {
         })
     }
     /// Smallest unit of storage as `(elements, bytes)`.
+    #[inline]
     pub fn block(self) -> (usize, usize) {
         if let Some(bits) = self.bits() {
             return if bits < 8 {
@@ -236,6 +239,7 @@ impl DType {
         }
     }
     /// Bytes of `len` elements. Types of fewer than 8 bits fill the last byte with zeros.
+    #[inline]
     pub fn bytes(self, len: usize) -> usize {
         if let Some(bits) = self.bits() {
             return (len * bits).div_ceil(8);

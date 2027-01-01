@@ -206,6 +206,10 @@ name = "llm"
 required-features = ["std"]
 
 [[test]]
+name = "latent"
+required-features = ["std"]
+
+[[test]]
 name = "moe"
 required-features = ["std"]
 
@@ -241,10 +245,15 @@ codegen-units = 1
 [profile.quick]
 inherits = "release"
 lto = "off"
-codegen-units = 16
+codegen-units = 256
+incremental = true
 
 [profile.dev]
 opt-level = 1
+debug = "line-tables-only" # Enough for backtraces; full debug info takes long to write and link.
+
+[profile.dev.package."*"]
+debug = false
 
 [workspace]
 members = ["crates/forja-audio", "crates/forja-data", "crates/forja-metrics", "crates/forja-nostd", "crates/forja-remote", "crates/forja-rl", "crates/forja-train", "crates/forja-vision"]

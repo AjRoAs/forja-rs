@@ -2,7 +2,7 @@
 //! Attention itself, grouped-query included, is [`attention`](super::attention).
 
 use std::prelude::v1::*;
-use super::{AttentionOptions, CausalAlignment, attention_with};
+use super::{AttentionOptions, CausalAlignment, attention_with, attention_with_sinks};
 use crate::backend::Places;
 use crate::{DType, Device, Tensor};
 
@@ -20,6 +20,8 @@ pub struct Yarn {
     pub extrapolation: f32,
     /// Multiplies `cos` and `sin`.
     pub magnitude: f32,
+    /// Whether the ramp starts and ends at whole pairs, as in the paper; gpt-oss does not.
+    pub truncate: bool,
 }
 
 impl Yarn {
@@ -31,6 +33,7 @@ impl Yarn {
             beta_slow: 1.0,
             extrapolation: 1.0,
             magnitude: Yarn::magnitude(factor, 1.0),
+            truncate: true,
         }
     }
 
@@ -49,8 +52,11 @@ impl Yarn {
             let length = self.trained as f32 / (turns * 2.0 * std::f32::consts::PI);
             dims as f32 * length.ln() / (2.0 * base.ln())
         };
-        let low = pair(self.beta_fast).floor().max(0.0);
-        let high = pair(self.beta_slow).ceil().min(dims as f32 - 1.0);
+        let (mut low, mut high) = (pair(self.beta_fast), pair(self.beta_slow));
+        if self.truncate {
+            (low, high) = (low.floor(), high.ceil());
+        }
+        let (low, high) = (low.max(0.0), high.min(dims as f32 - 1.0));
         let keep = |i: usize| 1.0 - ((i as f32 - low) / (high - low).max(0.001)).clamp(0.0, 1.0);
         (0..dims / 2)
             .map(|i| keep(i) * self.extrapolation)
@@ -269,7 +275,8 @@ pub struct KvCache {
     /// one.
     fixed: bool,
     /// The type entries are stored in; `None` keeps the type they come in. `F16` halves the
-    /// memory, as llama.cpp's default cache does.
+    /// memory, as llama.cpp's default cache does. `Q8_0` takes 3.8 times less than `F32`, for heads of a multiple of 64
+    /// values.
     pub dtype: Option<DType>,
 }
 
@@ -320,9 +327,15 @@ impl KvCache {
     /// Room is made for `least` rows, if that is enough.
     fn put(&mut self, slot: usize, new: &Tensor, least: usize) {
         let new = match self.dtype {
-            Some(d) => new.detach().to_dtype(d),
+            Some(d) => new.detach().stored_as(d),
             None => new.detach(),
         };
+        assert!(
+            !new.dtype().is_quantized() || new.row_words().is_some(),
+            "a cache in {:?} needs heads whose blocks are whole words, not of {} values",
+            new.dtype(),
+            new.shape()[new.rank() - 1]
+        );
         let (r, len) = (new.rank(), self.len);
         let need = len + new.shape()[r - 2];
         let old = if slot == 0 { &mut self.k } else { &mut self.v };
@@ -408,6 +421,20 @@ impl KvCache {
             return self.attention(q, k, v, o.causal, o.scale);
         }
         self.push(k, v);
+        let (k, v, o) = self.seen(q, o);
+        attention_with(q, &k, &v, None, &o)
+    }
+
+    /// [`KvCache::attention_with`] with the sinks of [`attention_with_sinks`](super::attention_with_sinks).
+    pub fn attention_with_sinks(&mut self, q: &Tensor, k: &Tensor, v: &Tensor, sinks: &Tensor, o: &AttentionOptions) -> Tensor {
+        assert_eq!(o.alignment, CausalAlignment::BottomRight, "the queries of a cache are its newest positions");
+        self.push(k, v);
+        let (k, v, o) = self.seen(q, o);
+        attention_with_sinks(q, &k, &v, sinks, &o)
+    }
+
+    /// The keys and values that the window of the newest positions `q` reaches, and the options for them.
+    fn seen(&self, q: &Tensor, o: &AttentionOptions) -> (Tensor, Tensor, AttentionOptions) {
         let tq = q.shape()[q.rank() - 2];
         let reach = o.window.map_or(self.len, |w| self.len.min(w + tq - 1));
         let mut o = *o;
@@ -417,7 +444,7 @@ impl KvCache {
             o.causal = true;
         }
         let rows = |t: &Option<Tensor>| t.as_ref().unwrap().rows(self.len - reach, reach);
-        attention_with(q, &rows(&self.k), &rows(&self.v), None, &o)
+        (rows(&self.k), rows(&self.v), o)
     }
 
     /// [`KvCache::attention_with`] from what the products give, as `[positions, heads * head]`.
@@ -476,6 +503,24 @@ impl KvCache {
     pub fn get(&self) -> Option<(Tensor, Tensor)> {
         let rows = |t: &Option<Tensor>| Some(t.as_ref()?.rows(0, self.len));
         Some((rows(&self.k)?, rows(&self.v)?))
+    }
+
+    /// A copy of `len` positions from `start` on, as they are stored.
+    pub fn narrow(&self, start: usize, len: usize) -> KvCache {
+        assert!(start + len <= self.len, "positions {start}+{len} of {}", self.len);
+        let rows = |t: &Option<Tensor>| t.as_ref().map(|t| t.rows(start, len));
+        KvCache { k: rows(&self.k), v: rows(&self.v), len, ..self.clone() }
+    }
+
+    /// The positions of these one after another, as they are stored.
+    pub fn cat(all: &[&KvCache]) -> KvCache {
+        let mut out = all.first().map_or_else(KvCache::new, |c| c.narrow(0, c.len));
+        out.reserve(all.iter().map(|c| c.len).sum());
+        for (k, v) in all.iter().skip(1).filter_map(|c| c.get()) {
+            out.push(&k, &v);
+        }
+        out.reserve(all.first().map_or(0, |c| c.room));
+        out
     }
 
     /// A copy of the positions held on another device, without the room for more: to keep on the host a

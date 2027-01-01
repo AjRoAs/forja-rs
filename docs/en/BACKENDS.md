@@ -554,6 +554,7 @@ Hand-fused kernels. They are optional methods of `Backend`: if one returns `None
 | `rope` | slices, four multiplications, two additions and concatenation | ✅ | ✅ | ✅ |
 | `swiglu` | sigmoid and two multiplications | ✅ | ✅ | ✅ |
 | `gated_delta` | for each step, seven operations: forget, read with the key, correct and read with the query | ✅ | ✅ | ✅ |
+| `selective_scan` | exponential, products and `log2(n)` passes over tensors of `[n, channels, state]` | ✅ | | |
 | `curve` | up to 25 passes: activations, inverse trigonometric, hyperbolic, roundings, `log1p`, `expm1`, and each with its slope for the gradient | ✅ | ✅ | ✅ |
 | `halves` (`f16` and `bf16` elementwise) | convert to `f32`, compute and convert | ✅ | ✅ | ✅ |
 | `pair` | `hypot`, `remainder`, `div_trunc`, `logaddexp`, `prelu` and `glu` | ✅ | ✅ | ✅ |
@@ -652,6 +653,7 @@ Hand-fused kernels. They are optional methods of `Backend`: if one returns `None
 - **Sine on Vulkan:** it is the driver's. WGSL only guarantees it between -π and π: the Radeon 880M gives 0 for `sin(1e10)`.
 - **`write`** is the only operation that changes a buffer. It only does so if nobody else holds it: otherwise, it returns `false` and `KvCache` creates another one. So tensors remain immutable for whoever uses them.
 - **`attention_rows` and `write_rows`** are for generating several sequences at once (`nn::KvPool`). The caches of all of them share two tensors per layer and each one occupies a stretch of rows, which grows by half again when it fills up. One step is the same launches with 16 sequences as with one. The sliding window is included; the score cap and WebGL use the composition.
+- **Cache in `Q8_0`** (`KvCache::with_dtype(DType::Q8_0)`): blocks of 32 values along each head, 34 bytes. Rows are written in place and copied by words, so the head has to be a multiple of 64 values; otherwise it fails with a message. The attention kernel opens each row as it reads it, on the CPU, in WGSL and in C (`Backend::attends_blocks`), and the device rounds the new values itself (`flag_to_blocks` in `backend/flags.rs`, with the bytes of the CPU). With 8 new positions or more, as with `F16`, the layer is opened whole on the GPU while it is computed. On a remote or shared-out device, always. Tested on CPU and on software Vulkan (llvmpipe); not tested or measured on a real GPU. For CUDA, HIP and OpenCL it was only checked that the kernel compiles and that its functions open and round well: PoCL, the OpenCL for CPUs, also fails with the attention kernels in `F32`. `KvCache::narrow` and `KvCache::cat` cut and join caches without rounding again.
 - **Few launches per step** (`src/backend/native/decoder.c`, `joined.c`, `early.rs`). Each launch costs around 1 µs even if it does almost nothing. A Qwen2.5 layer goes from 22-26 to 8, with the same bits:
   - **`nn::Projected`** with `KvCache::attention_of` or `KvPool::attention_of` gives the GPU everything that goes from the matrix products to the attention. Where there is no kernel, it is composed.
   - **`Tensor::matmul_t_each`** and `io::Weight::products` multiply several weights by the same activations. A small matrix occupies few groups and leaves almost the whole GPU free; together they fill it. The kernels are those of `packed.c`. Those missing from `joined.ptx` are compiled if there is NVRTC; otherwise, they go one by one.
@@ -730,8 +732,10 @@ Hand-fused kernels. They are optional methods of `Backend`: if one returns `None
 - **Image gradient in a convolution:** it is a matrix product of the output gradient with the kernel flipped, without copying windows. With stride 2 there are four, one per pixel parity. With larger strides the windows overlap little: they are copied and summed.
 - **Where they are:** the layer kernels of CUDA, HIP and OpenCL, in `native/layers.c`, which is compiled together with `kernels.c`; whatever launches them, in `native/layers.rs`. Those of WGSL, in `gpu/conv.rs` and `gpu/layers.rs`. The geometry of the convolutions is common to all: `planar.rs`.
 - **`gated_delta`** (`Tensor::gated_delta`) is the linear attention of Gated DeltaNet and Qwen3.5. On GPU, each thread traverses the whole sequence with one column of the memory of one head, because the columns do not depend on each other. On CPU, one task per head.
-- **`attention`, `rms_norm`, `rope`, `swiglu`, `gated_delta`, `normalize_scaled`, `norm_rows`, `lstm_cell` and `lstm` have no gradients:** a tensor that requires them always uses the composition.
+- **`selective_scan`** (`Tensor::selective_scan`) is the scan of Mamba. On CPU, each thread takes 64 channels through the whole sequence, with their states in the first-level cache. On GPUs it is always the composition.
+- **`attention`, `rms_norm`, `rope`, `swiglu`, `gated_delta`, `selective_scan`, `normalize_scaled`, `norm_rows`, `lstm_cell` and `lstm` have no gradients:** a tensor that requires them always uses the composition.
 - **Threads on CPU:** matrix products with packed weights and attention use a thread pool of their own (`src/backend/threads.rs`), one per physical core, which stays alert for 200 µs after each loop. Waking up Rayon's cost a good part of each matrix product. `RAYON_NUM_THREADS` also limits it, and inside a Rayon pool chosen by the program that one is used. Each thread starts with its share of the tasks and then helps the others from the end of theirs. This way, a repeated matrix product with the same weights may find them still in its core's cache. Elementwise operations, type conversions and softmax stay on the Rayon threads, but with that same split (`threads::spread`): thread `i` always starts with stretch `i` of the tensor. With Rayon's split, what one operation left in a core's cache was read by another in the next one, and on a processor with two groups of cores that do not share cache (4 + 6 on this Zen 5) that means going to memory: summing 4 million values took 1.4 times longer, and softmax, 2. `f32` products of fewer than 2^20 multiplications, with weights that fit in the cache of one core, run on the calling thread: split, they gained a few microseconds and kept the others spinning. With that, and without checking the indices in parallel when there are few, the CartPole DQN takes 1.3 s of CPU instead of 5.3, in 1.28 s of wall time instead of 1.55 (4 threads, 2026-12-30).
+- **Many small products that do not depend on each other** (`Device::at_once`), such as the experts of a token: each thread does a whole task, with its loops in series. Sharing each product of 3 µs among the threads made 4 threads perform like 1.4. If a task costs more than the share of each thread, they go in order, and also with gradients, while a profile runs and on the other devices. `nn::Moe` does not use it: `Module` does not require `Sync`.
 - **Short functions on the CPU:** with fewer than 32,768 elements almost everything goes on one thread. Expensive functions (`gelu`, `tanh`, `exp`...), `softmax` and `layer_norm` use that thread pool from about 5 µs of work (`for_rows_worth`). The values do not change. Inside a Rayon pool, or if another thread is already using it, they go on one.
 
 ### Products on Vulkan and WebGPU with stored weights
@@ -762,6 +766,7 @@ With TF32 on (`Device::set_tf32`) and from 9 rows, quantized weights go through 
 | `f32`, `f16`, `bf16` | up to 256 | AVX-512 | blocks of 4 rows of weights by 6 of `A`, without packing | `cpu_float.rs` |
 | `f32`, `f16`, `bf16` | up to 32 | AVX2 | 1 row of weights by 4 of `A` | `cpu_float.rs` |
 | quantized | up to 7 | AVX-512 with VNNI, VBMI and GFNI (Zen 4, Ice Lake) | 256 codes at a time | `cpu_wide_dots.rs` |
+| quantized, except the lattices and `TQ1_0` | up to 7 | AVX-512 with VNNI, without VBMI or GFNI (Cascade Lake) | 256 codes at a time, unpacked with permutations and shifts | `cpu_wide_dots.rs`, `rows_older` |
 | quantized | from 8 | AVX-512 VNNI | 8 unpacked rows of weights by 16 of `A` | `cpu_packed.rs` |
 | quantized | any | AVX2 | 32 codes at a time | `cpu_packed.rs` |
 
@@ -770,6 +775,7 @@ In the other cases, and on ARM and WebAssembly, the floating-point ones go throu
 With quantized weights, the CPU rounds the activations to 8 bits per group. It also does so when XDNA leaves it a small product. The scale preserves NaNs: a non-finite activation gives non-finite results in its row without changing the others (`what_is_not_finite_stays_in_its_row`).
 
 - **With one row, unpacking the weights dominates:** `gf2p8affine` extracts a bit field in one step, and the lattices of `IQ2_XXS`, `IQ3_XXS` and `IQ3_S` are read from registers with `vpermi2b`, without one read per point. Those of `IQ2_XS`, `IQ2_S`, `IQ1_S` and `IQ1_M`, with numbers of 9 to 11 bits, are read from a table in memory.
+- **Without VBMI or GFNI** the weights are requested 2 KiB before they are used: with one row, the processor did not fetch them early enough. Writing runs at 1.05 to 1.3 times llama.cpp on a Cascade Lake ([measurements](https://github.com/ajroas/inferllm-rs/blob/main/docs/RESULTADOS.md), in Spanish). The Zen 4 path has no such request: it has not been measured. The `f16`, `bf16` and `f32` weights do, on every AVX-512.
 - **`bf16` loses no precision:** ggml also rounds the activations to `bf16` to use AVX512-BF16, and its result deviates 2e-3 from the exact one. Here the activations stay in `f32`.
 - **When touching `cpu_wide_dots.rs`:** no closures inside iterators (`for_each`, `map`): if they are compiled separately they lose the instruction set, and each one becomes a call (13 times slower).
 
@@ -984,7 +990,7 @@ For inference (for training, see [below](#training-on-several-devices)). You can
 
 | `--device` | What it does |
 |---|---|
-| `cuda:0+cpu` | Fills the GPU from the end of the model and leaves what does not fit on the CPU |
+| `cuda:0+cpu` | Fills the GPU from the end of the model and leaves what does not fit on the CPU, even if it does not fit in RAM either, when the weights are mapped (see [`Pager`](#weights-that-do-not-fit-in-ram)) |
 | `20@cuda:0+cpu` | The last 20 blocks and the output on the GPU, like `-ngl 21` in llama.cpp (which counts the output) |
 | `8@cuda:0+4@gpu:1+cpu` | As many as needed, of any type |
 | `auto` | Measures the blocks on each GPU and on the CPU, and chooses |
@@ -1013,7 +1019,44 @@ let s = Session::split(&g, &Devices::parse("20@cuda:0+cpu")?)?; // s.parts() say
 
 **Different networks at once: `Setup::part` and `parallel::stage`.** `stage` runs each network in its own thread and passes the results in order: while the second works on one item, the first prepares the next. With a single item there is nothing to overlap. A network that cannot be cut asks for `Setup::whole`, which rejects `cuda:0+cpu`.
 
+**A part of each block on the CPU: `Blocks::apart`.** The weights that it points at (in a model of experts, the experts) compute on the CPU, from their file, and the rest of the block stays on the GPU. You say in how many blocks, the first ones. With `None` and `cuda:0+cpu`, only as many leave as needed for the rest to fit on the GPU, and if it does not fit even then, whole blocks go to the CPU too. With `auto` the number has to be given. Tested with a software Vulkan (llvmpipe): the results are the same, but the speed on a real GPU has not been measured.
+
 **When it pays.** To fit a model that does not fit, whenever the alternative is the CPU alone. If it fits on the fast GPU, cutting it makes it slower: the blocks run one after another and the slow device sets the pace. [Timings](COMPARATIVA.md#a-split-model).
+
+## Measuring links and choosing the split
+
+To know what holds a split model back and where to cut it. It works for the devices of this machine and for those of others, with `forja-remote`.
+
+| Piece | What it gives |
+|---|---|
+| `links::Link`, `links::Links` | Latency and bandwidth between devices, in their memory and from a file, and how long a given size takes to move |
+| `flow::Flow` | By block: its weight, the bytes that enter it and how long it takes on each device. `Flow::measure` for models in Rust, `Flow::graph` for ONNX |
+| `Flow::best`, `Flow::estimate` | The best split with the memory there is, and what another one would take. `Plan::bottleneck` says what holds it back |
+| `flow::share` | How many samples of the batch to give each device if they are not equally fast |
+| `stream::Stream` | Copying in less time: another way, in pieces or joining short tensors |
+| `process::Group::links` | The network between the processes of a group |
+
+```rust,ignore
+let links = Links::measure(&devices)?;
+let flow = Flow::graph(&graph, &devices)?;
+let plan = flow.best(&links, Goal::Latency)?;
+println!("{links}\n{flow}\n{plan}");
+let session = Session::split(&graph, &plan.devices()?)?;
+```
+
+Examples: `cargo run --release --example links -- cuda:0,gpu:1 --file model.safetensors` and, across machines, `cargo run --release -p forja-remote --example cluster -- gpu-a gpu-b`.
+
+- **How a link is measured:** copies from 8 bytes to 64 MB, the best of several for each size, and the line `latency + bytes / bandwidth` that is closest to them in proportion. `Link::error` says how far the worst one is, and `Link::samples` keeps the times. It stops growing once a copy takes more than a quarter of a second.
+- **Disk:** on Linux and Windows it is read without going through the cache of the system, if the file system allows it. If not, `Link::route` is `Cached`, and the result may be that of memory.
+- **What `Flow::best` looks for:** it tries every split in which each device takes one run of neighbouring blocks or none, so the result is exact for the measured times. `Goal::Latency` looks for the shortest pass, and `Goal::Throughput` for more passes per second with all of them at once, as in `Pipeline`. It takes up to 10 devices.
+- **Difference from `auto`:** `auto` fills the devices in order of speed and counts each copy as a round trip to the host. `Flow::best` uses the measured link between each pair, and also works with remote devices.
+- **System memory:** the CPU and an integrated GPU are combined only if the whole model fits in it.
+- **By token:** measure with the input of one token. `Flow::items` divides what is printed when a pass has several.
+- **Pieces:** they only help if the tensor stops at another device on the way, because then one copy leaves while the next one arrives. `Stream::plan` proposes them only if it expects to gain 20 %.
+- **`Stream::rounded` changes the values:** it sends `f32` in 16 bits. It is never chosen by itself.
+- **Cards at rest:** an RTX 5070 Laptop runs 35 times slower for the first 100 or 200 ms. That is why every device works for 300 ms before it is measured, also with `auto` and when a graph is split. In `auto` and in the pass of the whole graph, after a first pass, which compiles the kernels.
+- **Tested:** on CPU on Linux, between processes and servers of one machine, and on Windows with an RTX 5070 Laptop (CUDA and Vulkan) and a Radeon 860M (Vulkan and OpenCL), with direct disk reads. Between the two cards the data goes through the host.
+- **Untested:** direct copies between two cards of the same API, a real network, and direct disk reads on ARM64.
 
 ## Training on several devices
 
@@ -1045,7 +1088,7 @@ Example of all of them, with the same model: `cargo run --release --example para
 
 **Several processes (`forja::process`).** `process::launch(n)` starts `n` copies of the program on this machine; across machines the `torchrun` variables work (`RANK`, `WORLD_SIZE`, `MASTER_ADDR` and `MASTER_PORT`). They communicate over TCP.
 
-- **No encryption or authentication,** as in PyTorch: only on trusted networks.
+- **No encryption or authentication,** as in PyTorch: only on trusted networks. With `forja_remote::group`, each process first proves that it knows the token; it is still unencrypted.
 - **If a process fails or diverges,** the others return an error instead of hanging: before each operation they check that all are on the same one. If one dies with an NCCL operation already launched, the others can indeed hang waiting for the GPU.
 - **Same weights on all,** bit for bit, with devices of the same type. With different types each rounds its own way: `Training` equalizes them at the end of each epoch, and in your own loop you must call `Group::sync`.
 - **With `forja-train`:** each process reads only its part of the data, the metrics are those of all, and process 0 writes the files, in a folder that all can read.
@@ -1112,13 +1155,25 @@ w.save("modelo.gguf")?;
 
 - **What it opens:** safetensors, GGUF, PyTorch and `.bpk`, recognized by their content and not by the name; `*.index.json` indices; split models (`-00001-of-00003`), through any of their parts. In a directory it looks for the usual Hugging Face names and, if there are several candidates, asks you to choose. ONNX is opened with `forja::graph`: it is a graph, not a list of weights.
 - **Memory mapping:** `Weights::open` (and the `SafeFile`, `Gguf`, `BurnPack`, `PtFile` and `io::load` readers) map the files read-only on 64-bit systems (Unix and Windows), sharing pages between processes. On CPU, tensors aligned to 4 bytes and with a length that is a multiple of 4 (except `Bool`) point directly to the mapping without copying (`Tensor::is_mapped()`); if an optimizer updates them, they copy on write. On GPU they are uploaded from the mapping without intermediate buffers on the host. `Weights::open_copied` disables the mapping.
+
+### Weights that do not fit in RAM
+
+The system reads the mapped weights that are missing from the file, but it evicts those unused for the longest time, and in a model that repeats its blocks in order those are the next ones: with a little too much, every pass reads the whole file again. `io::Pager` (`src/io/paging.rs`) keeps the blocks that fit and reads again only the others, spaced apart:
+
+- **`Pager::new(blocks, room)`** gives `None` if everything fits. Only mapped tensors count.
+- **`enter(i)`** before each block: requests the next two that are read and releases the previous one. It does not wait or change any value.
+- **`io::Residents`** is for models that use only some parts in each pass, such as experts: the most used ones stay, and the others are requested with `ask` and released with `used`. A use loses half its weight once each part has had 64 on average. `resize` changes the room as the free memory changes. `io::Uses` keeps the count, and also serves for copies on a GPU: bringing a part there costs, so `change` only swaps those that are used clearly more, and when it is asked to.
+- **No reading around** (`MADV_RANDOM`, only on Unix) in those parts: when a page was touched, the system also brought those of experts that are not used.
+- **They have to be released at once** (`MADV_DONTNEED` and `POSIX_FADV_DONTNEED` on Linux). Only marking them as cold filled the memory, and then Linux stops reading ahead and goes page by page.
+- **Free memory:** on Linux it also counts the limit of the `cgroup`s (containers, services), versions 1 and 2, with cached files as free.
+- **Tested** on Linux with `cgroup` v1. The v2, with test files. On Windows (`PrefetchVirtualMemory`, `VirtualUnlock`) it compiles and has not been run; on macOS, not even compiled.
 - **`Recipe`:** `--dtype` applies to tensors with two or more axes; vectors (biases, norms) keep their type. `--quant` applies to the matrices of linear layers, by name and shape: it does not touch embeddings or norms. `PATTERN=FORMAT` decides by name and overrides the above. A tensor that does not fill the blocks of the format stays in the `--dtype` type, or in `f16`.
 - **`weight` or `tensor`:** the block formats (MX, NVFP4, `NF4`, `FP4`, GPTQ, AWQ) only multiply, so `Weights::tensor` opens them up and `Weights::weight` leaves them as they are.
 - **Saving:** `.gguf` supports the GGUF types; `.safetensors`, the non-quantized ones and the blocks that have a name on Hugging Face; `.bpk`, those of Burn. If the format does not support a type it returns an error before writing. Saving gathers all the tensors in memory.
 - **Quantizing** runs on the CPU. `Weights::imatrix` or `--imatrix FILE` provide the [importance matrix](#importance-matrix); a weight that is not in it is quantized without importances, or returns an error in the formats that require it.
 - **Weight normalization** (PyTorch's `weight_norm`, common in audio networks): `Weights::weight_norm` joins `weight_g` and `weight_v`, or `parametrizations.weight.original0` and `original1`, into `weight`. Only by rows (`dim=0`).
 - **Convolutions and `--quant`:** the recipe only quantizes matrices. A program that also wants to quantize its kernels puts them with the channels last (`Remap::map`) and adds a rule with `Recipe::matrices`, as speak-rs does.
-- **LoRA adapters:** `Adapter::open` reads a PEFT directory or a GGUF of llama.cpp. `Weights::lora(&adapter, strength)` merges it while reading each tensor: a quantized one is unpacked, added and quantized again only once, in its type or in that of the recipe; in GPTQ and AWQ it is an error. `Weights::lora_apart` keeps it beside the weight, which works with any storage and allows changing or removing it (`Weight::without_lora`, `Weight::with_lora`) without reading the file again. The names have to be those of the open model: `Adapter::rename` changes them.
+- **LoRA adapters:** `Adapter::open` reads a PEFT directory or a GGUF of llama.cpp. `Weights::lora(&adapter, strength)` merges it while reading each tensor: a quantized one is unpacked, added and quantized again only once, in its type or in that of the recipe; in GPTQ and AWQ it is an error. `Weights::lora_apart` keeps it beside the weight, which works with any storage and allows changing or removing it (`Weight::without_lora`, `Weight::with_lora`) without reading the file again. With `LowRank::by_rows` each row of the product has its own strength, so a single pass serves texts with different adapters. The names have to be those of the open model: `Adapter::rename` changes them.
 - **Recent GGUF:** `llama-quantize` b13548 writes four axes in all tensors, with padding ones. On reading they are removed if all have four and one of them is a vector.
 
 ## Generated files

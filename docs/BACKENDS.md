@@ -554,6 +554,7 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 | `rope` | recortes, cuatro productos, dos sumas y unión | ✅ | ✅ | ✅ |
 | `swiglu` | sigmoide y dos productos | ✅ | ✅ | ✅ |
 | `gated_delta` | por cada paso, siete operaciones: olvidar, leer con la clave, corregir y leer con la consulta | ✅ | ✅ | ✅ |
+| `selective_scan` | exponencial, productos y `log2(n)` pasadas sobre tensores de `[n, canales, estado]` | ✅ | | |
 | `curve` | hasta 25 pasadas: activaciones, trigonométricas inversas, hiperbólicas, redondeos, `log1p`, `expm1`, y cada una con su pendiente por el gradiente | ✅ | ✅ | ✅ |
 | `halves` (`f16` y `bf16` elemento a elemento) | convertir a `f32`, calcular y convertir | ✅ | ✅ | ✅ |
 | `pair` | `hypot`, `remainder`, `div_trunc`, `logaddexp`, `prelu` y `glu` | ✅ | ✅ | ✅ |
@@ -652,6 +653,7 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 - **Seno en Vulkan:** es el del driver. WGSL solo lo garantiza entre -π y π: la Radeon 880M da 0 para `sin(1e10)`.
 - **`write`** es la única operación que cambia un buffer. Solo lo hace si nadie más lo tiene: si no, devuelve `false` y `KvCache` crea otro. Así los tensores siguen siendo inmutables para quien los usa.
 - **`attention_rows` y `write_rows`** son para generar varias secuencias a la vez (`nn::KvPool`). Las cachés de todas comparten dos tensores por capa y cada una ocupa un tramo de filas, que crece a la mitad más cuando se llena. Un paso son los mismos lanzamientos con 16 secuencias que con una. La ventana deslizante va dentro; el tope de puntuaciones y WebGL usan la composición.
+- **Caché en `Q8_0`** (`KvCache::with_dtype(DType::Q8_0)`): bloques de 32 valores a lo largo de cada cabeza, 34 bytes. Las filas se escriben en su sitio y se copian por palabras, así que la cabeza tiene que ser múltiplo de 64 valores; si no, falla con un mensaje. El kernel de atención abre cada fila según la lee, en la CPU, en WGSL y en C (`Backend::attends_blocks`), y el dispositivo redondea él los valores nuevos (`flag_to_blocks` en `backend/flags.rs`, con los bytes de la CPU). Con 8 posiciones nuevas o más, como con `F16`, la capa se abre entera en la GPU mientras se calcula. En un dispositivo remoto o repartido, siempre. Probado en CPU y en Vulkan por software (llvmpipe); sin probar ni medir en una GPU real. En CUDA, HIP y OpenCL solo se ha comprobado que el kernel compila y que sus funciones abren y redondean bien: PoCL, el OpenCL de CPU, falla también con los kernels de atención en `F32`. `KvCache::narrow` y `KvCache::cat` cortan y juntan cachés sin volver a redondear.
 - **Pocos lanzamientos por paso** (`src/backend/native/decoder.c`, `joined.c`, `early.rs`). Cada lanzamiento cuesta alrededor de 1 µs aunque no haga casi nada. Una capa de Qwen2.5 pasa de 22-26 a 8, con los mismos bits:
   - **`nn::Projected`** con `KvCache::attention_of` o `KvPool::attention_of` da a la GPU todo lo que va de los productos a la atención. Donde no hay kernel, se compone.
   - **`Tensor::matmul_t_each`** e `io::Weight::products` multiplican varios pesos por las mismas activaciones. Una matriz pequeña ocupa pocos grupos y deja libre casi toda la GPU; juntas la llenan. Los kernels son los de `packed.c`. Los que faltan en `joined.ptx` se compilan si hay NVRTC; si no, van uno a uno.
@@ -730,8 +732,10 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 - **Gradiente de la imagen en una convolución:** es un producto del gradiente de la salida con el núcleo al revés, sin copiar ventanas. Con paso 2 son cuatro, uno por paridad de los píxeles. Con pasos mayores las ventanas se solapan poco: se copian y se suman.
 - **Dónde están:** los núcleos de capas de CUDA, HIP y OpenCL, en `native/layers.c`, que se compila junto a `kernels.c`; quien los lanza, en `native/layers.rs`. Los de WGSL, en `gpu/conv.rs` y `gpu/layers.rs`. La geometría de las convoluciones es común a todos: `planar.rs`.
 - **`gated_delta`** (`Tensor::gated_delta`) es la atención lineal de Gated DeltaNet y Qwen3.5. En GPU, cada hilo recorre toda la secuencia con una columna de la memoria de una cabeza, porque las columnas no dependen unas de otras. En CPU, una tarea por cabeza.
-- **`attention`, `rms_norm`, `rope`, `swiglu`, `gated_delta`, `normalize_scaled`, `norm_rows`, `lstm_cell` y `lstm` no tienen gradientes:** un tensor que los pide usa siempre la composición.
+- **`selective_scan`** (`Tensor::selective_scan`) es el recorrido de Mamba. En CPU, cada hilo lleva 64 canales por toda la secuencia, con sus estados en la caché de primer nivel. En las GPU es siempre la composición.
+- **`attention`, `rms_norm`, `rope`, `swiglu`, `gated_delta`, `selective_scan`, `normalize_scaled`, `norm_rows`, `lstm_cell` y `lstm` no tienen gradientes:** un tensor que los pide usa siempre la composición.
 - **Hilos en CPU:** los productos con pesos empaquetados y la atención usan un grupo de hilos propio (`src/backend/threads.rs`), uno por núcleo físico, que sigue atento 200 µs después de cada bucle. Despertar a los de Rayon costaba buena parte de cada producto. `RAYON_NUM_THREADS` también lo limita, y dentro de un grupo de Rayon elegido por el programa se usa ese. Cada hilo empieza por su parte de las tareas y después ayuda a los demás por el final de la suya. Así, un producto repetido con los mismos pesos puede encontrarlos aún en la caché de su núcleo. Las operaciones elemento a elemento, las conversiones de tipo y softmax siguen en los hilos de Rayon, pero con ese mismo reparto (`threads::spread`): el hilo `i` empieza siempre por el tramo `i` del tensor. Con el reparto de Rayon, lo que una operación dejaba en la caché de un núcleo lo leía otro en la siguiente, y en un procesador con dos grupos de núcleos que no comparten caché (4 + 6 en este Zen 5) eso es ir a memoria: sumar 4 millones de valores tardaba 1,4 veces más, y softmax, 2. Los productos `f32` de menos de 2^20 multiplicaciones, con pesos que caben en la caché de un núcleo, se hacen en el hilo que llama: repartidos ganaban unos microsegundos y tenían a los demás girando. Con eso, y sin comprobar los índices en paralelo si son pocos, el DQN de CartPole gasta 1,3 s de CPU en vez de 5,3, en 1,28 s de reloj en vez de 1,55 (4 hilos, 30-12-2026).
+- **Muchos productos pequeños que no dependen entre sí** (`Device::at_once`), como los expertos de un token: cada hilo hace una tarea entera, con sus bucles en serie. Repartir entre los hilos cada producto de 3 µs hacía que 4 hilos rindieran como 1,4. Si una tarea cuesta más que lo que toca a cada hilo, van en orden, y también con gradientes, con un perfil en marcha y en los demás dispositivos. `nn::Moe` no lo usa: `Module` no exige `Sync`.
 - **Funciones cortas en la CPU:** con menos de 32.768 elementos casi todo va en un hilo. Las funciones caras (`gelu`, `tanh`, `exp`...), `softmax` y `layer_norm` usan ese grupo de hilos a partir de unos 5 µs de trabajo (`for_rows_worth`). Los valores no cambian. Dentro de un grupo de Rayon, o si otro hilo ya lo está usando, van en uno.
 
 ### Productos en Vulkan y WebGPU con pesos guardados
@@ -762,6 +766,7 @@ Con TF32 encendido (`Device::set_tf32`) y desde 9 filas, los pesos cuantizados v
 | `f32`, `f16`, `bf16` | hasta 256 | AVX-512 | bloques de 4 filas de pesos por 6 de `A`, sin empaquetar | `cpu_float.rs` |
 | `f32`, `f16`, `bf16` | hasta 32 | AVX2 | 1 fila de pesos por 4 de `A` | `cpu_float.rs` |
 | cuantizados | hasta 7 | AVX-512 con VNNI, VBMI y GFNI (Zen 4, Ice Lake) | 256 códigos de cada vez | `cpu_wide_dots.rs` |
+| cuantizados, menos los de rejilla y `TQ1_0` | hasta 7 | AVX-512 con VNNI, sin VBMI ni GFNI (Cascade Lake) | 256 códigos de cada vez, abiertos con permutaciones y desplazamientos | `cpu_wide_dots.rs`, `rows_older` |
 | cuantizados | desde 8 | AVX-512 VNNI | 8 filas de pesos abiertas por 16 de `A` | `cpu_packed.rs` |
 | cuantizados | cualquiera | AVX2 | 32 códigos de cada vez | `cpu_packed.rs` |
 
@@ -770,6 +775,7 @@ En los demás casos, y en ARM y WebAssembly, los de coma flotante van por `gemm`
 Con pesos cuantizados, la CPU redondea las activaciones a 8 bits por grupo. También lo hace cuando XDNA le deja un producto pequeño. La escala conserva los NaN: una activación no finita da resultados no finitos en su fila sin cambiar las otras (`what_is_not_finite_stays_in_its_row`).
 
 - **Con una fila manda abrir los pesos:** `gf2p8affine` saca un campo de bits en un paso, y las rejillas de `IQ2_XXS`, `IQ3_XXS` e `IQ3_S` se leen de registros con `vpermi2b`, sin una lectura por punto. Las de `IQ2_XS`, `IQ2_S`, `IQ1_S` e `IQ1_M`, con números de 9 a 11 bits, se leen de una tabla en memoria.
+- **Sin VBMI ni GFNI** se piden los pesos 2 KiB antes de usarlos: con una fila, el procesador no los adelantaba lo bastante. Escribir va de 1,05 a 1,3 veces llama.cpp en un Cascade Lake ([medidas](https://github.com/ajroas/inferllm-rs/blob/main/docs/RESULTADOS.md)). El camino de Zen 4 no lleva esa petición: no se ha medido. Los pesos `f16`, `bf16` y `f32` sí, en todos los AVX-512.
 - **`bf16` no pierde precisión:** ggml redondea también las activaciones a `bf16` para usar AVX512-BF16, y su resultado se aparta 2e-3 del exacto. Aquí las activaciones siguen en `f32`.
 - **Al tocar `cpu_wide_dots.rs`:** nada de cierres dentro de iteradores (`for_each`, `map`): si se compilan aparte pierden el juego de instrucciones, y cada una pasa a ser una llamada (13 veces más lento).
 
@@ -984,7 +990,7 @@ Para inferencia (para entrenar, ver [abajo](#entrenar-en-varios-dispositivos)). 
 
 | `--device` | Qué hace |
 |---|---|
-| `cuda:0+cpu` | Llena la GPU desde el final del modelo y deja lo que no cabe en la CPU |
+| `cuda:0+cpu` | Llena la GPU desde el final del modelo y deja lo que no cabe en la CPU, aunque tampoco quepa en la RAM si los pesos están mapeados (ver [`Pager`](#pesos-que-no-caben-en-la-ram)) |
 | `20@cuda:0+cpu` | Los 20 últimos bloques y la salida en la GPU, como `-ngl 21` de llama.cpp (que cuenta la salida) |
 | `8@cuda:0+4@gpu:1+cpu` | Los que hagan falta, de cualquier tipo |
 | `auto` | Mide los bloques en cada GPU y en la CPU, y elige |
@@ -1013,7 +1019,44 @@ let s = Session::split(&g, &Devices::parse("20@cuda:0+cpu")?)?; // s.parts() dic
 
 **Redes distintas a la vez: `Setup::part` y `parallel::stage`.** `stage` ejecuta cada red en su hilo y pasa los resultados en orden: mientras la segunda trabaja con un elemento, la primera prepara el siguiente. Con un solo elemento no hay nada que solapar. Una red que no se puede cortar pide `Setup::whole`, que rechaza `cuda:0+cpu`.
 
+**Una parte de cada bloque en la CPU: `Blocks::apart`.** Los pesos que señala (en un modelo de expertos, los expertos) calculan en la CPU, desde su archivo, y el resto del bloque sigue en la GPU. Se dice en cuántos bloques, los primeros. Con `None` y `cuda:0+cpu` salen los justos para que lo demás quepa en la GPU, y si ni así cabe, van también bloques enteros a la CPU. Con `auto` hay que decir el número. Probado con Vulkan por software (llvmpipe): los resultados son los mismos, pero la velocidad en una GPU de verdad no se ha medido.
+
 **Cuándo compensa.** Para meter un modelo que no cabe, siempre que la alternativa sea la CPU sola. Si cabe en la GPU rápida, cortarlo lo hace más lento: los bloques van uno detrás de otro y manda el dispositivo lento. [Tiempos](COMPARATIVA.md#un-modelo-repartido).
+
+## Medir enlaces y elegir el reparto
+
+Para saber qué frena a un modelo repartido y dónde cortarlo. Vale para dispositivos de esta máquina y para los de otras, con `forja-remote`.
+
+| Pieza | Qué da |
+|---|---|
+| `links::Link`, `links::Links` | Latencia y ancho de banda entre dispositivos, en su memoria y desde un archivo, y lo que tarda en pasar un tamaño dado |
+| `flow::Flow` | Por bloque: lo que pesa, los bytes que le entran y lo que tarda en cada dispositivo. `Flow::measure` para modelos en Rust, `Flow::graph` para ONNX |
+| `Flow::best`, `Flow::estimate` | El mejor reparto con la memoria que hay, y lo que tardaría otro. `Plan::bottleneck` dice qué lo frena |
+| `flow::share` | Cuántas muestras del lote dar a cada dispositivo si no son igual de rápidos |
+| `stream::Stream` | Copiar en menos tiempo: por otro camino, en trozos o juntando tensores cortos |
+| `process::Group::links` | La red entre los procesos de un grupo |
+
+```rust,ignore
+let links = Links::measure(&devices)?;
+let flow = Flow::graph(&graph, &devices)?;
+let plan = flow.best(&links, Goal::Latency)?;
+println!("{links}\n{flow}\n{plan}");
+let session = Session::split(&graph, &plan.devices()?)?;
+```
+
+Ejemplos: `cargo run --release --example links -- cuda:0,gpu:1 --file model.safetensors` y, entre máquinas, `cargo run --release -p forja-remote --example cluster -- gpu-a gpu-b`.
+
+- **Cómo se mide un enlace:** copias de 8 bytes a 64 MB, la mejor de varias de cada tamaño, y la recta `latencia + bytes / ancho` que menos se separa de ellas en proporción. `Link::error` dice cuánto se separa la peor, y `Link::samples` guarda los tiempos. Se deja de crecer cuando una copia pasa de un cuarto de segundo.
+- **Disco:** en Linux y Windows se lee sin pasar por la caché del sistema, si el sistema de archivos deja. Si no, `Link::route` es `Cached`, y el resultado puede ser el de la memoria.
+- **Qué busca `Flow::best`:** prueba todos los repartos en que cada dispositivo lleva un tramo seguido de bloques o ninguno, así que el resultado es exacto para los tiempos medidos. `Goal::Latency` busca la pasada más corta, y `Goal::Throughput`, más pasadas por segundo con todos a la vez, como en `Pipeline`. Admite hasta 10 dispositivos.
+- **Diferencia con `auto`:** `auto` llena los dispositivos por orden de velocidad y cuenta cada copia como ida y vuelta al host. `Flow::best` usa el enlace medido entre cada par, y también sirve con dispositivos remotos.
+- **Memoria del sistema:** la CPU y una GPU integrada solo se combinan si el modelo entero cabe en ella.
+- **Por token:** mide con la entrada de un token. `Flow::items` divide lo que se imprime cuando una pasada lleva varios.
+- **Trozos:** solo ayudan si el tensor para en otro dispositivo por el camino, porque entonces una copia sale mientras llega la siguiente. `Stream::plan` los propone solo si espera ganar un 20 %.
+- **`Stream::rounded` cambia los valores:** manda los `f32` en 16 bits. Nunca se elige solo.
+- **Tarjetas en reposo:** una RTX 5070 Laptop trabaja 35 veces más despacio los primeros 100 o 200 ms. Por eso cada dispositivo trabaja 300 ms antes de medirlo, también con `auto` y al repartir un grafo. En `auto` y en la pasada entera del grafo, después de una primera pasada, que compila los kernels.
+- **Probado:** en CPU en Linux, entre procesos y servidores de una misma máquina, y en Windows con una RTX 5070 Laptop (CUDA y Vulkan) y una Radeon 860M (Vulkan y OpenCL), con lectura directa del disco. Entre las dos tarjetas los datos pasan por el anfitrión.
+- **Sin probar:** la copia directa entre dos tarjetas de la misma API, una red de verdad y la lectura directa del disco en ARM64.
 
 ## Entrenar en varios dispositivos
 
@@ -1045,7 +1088,7 @@ Ejemplo de todas, con el mismo modelo: `cargo run --release --example parallel -
 
 **Varios procesos (`forja::process`).** `process::launch(n)` arranca `n` copias del programa en esta máquina; entre máquinas valen las variables de `torchrun` (`RANK`, `WORLD_SIZE`, `MASTER_ADDR` y `MASTER_PORT`). Se comunican por TCP.
 
-- **Sin cifrar ni identificarse,** como en PyTorch: solo en redes de confianza.
+- **Sin cifrar ni identificarse,** como en PyTorch: solo en redes de confianza. Con `forja_remote::group`, cada proceso demuestra antes que conoce el token; sigue sin cifrar.
 - **Si un proceso falla o se desvía,** los demás dan un error en vez de quedarse esperando: antes de cada operación comprueban que todos están en la misma. Si uno muere con una operación de NCCL ya lanzada, los otros sí pueden quedarse esperando a la GPU.
 - **Mismos pesos en todos,** bit a bit, con dispositivos del mismo tipo. Con tipos distintos cada uno redondea a su manera: `Training` los iguala al final de cada época, y en un bucle propio hay que llamar a `Group::sync`.
 - **Con `forja-train`:** cada proceso lee solo su parte de los datos, las métricas son las de todos, y el proceso 0 escribe los archivos, en una carpeta que todos puedan leer.
@@ -1112,13 +1155,25 @@ w.save("modelo.gguf")?;
 
 - **Qué abre:** safetensors, GGUF, PyTorch y `.bpk`, reconocidos por su contenido y no por el nombre; índices `*.index.json`; modelos partidos (`-00001-of-00003`), por cualquiera de sus partes. En un directorio busca los nombres habituales de Hugging Face y, si hay varios candidatos, pide elegir. ONNX se abre con `forja::graph`: es un grafo, no una lista de pesos.
 - **Mapeo en memoria:** `Weights::open` (y los lectores `SafeFile`, `Gguf`, `BurnPack`, `PtFile` e `io::load`) mapean los archivos en solo lectura en sistemas de 64 bits (Unix y Windows), compartiendo páginas entre procesos. En CPU, los tensores alineados a 4 bytes y de longitud múltiplo de 4 (salvo `Bool`) apuntan directamente al mapeo sin copiar (`Tensor::is_mapped()`); si un optimizador los actualiza, copian al escribir. En GPU se suben desde el mapeo sin búferes intermedios en el host. `Weights::open_copied` desactiva el mapeo.
+
+### Pesos que no caben en la RAM
+
+El sistema lee del archivo los pesos mapeados que faltan, pero echa los que llevan más tiempo sin usarse, y en un modelo que repite sus bloques en orden esos son los siguientes: con que sobre un poco, cada pasada relee el archivo entero. `io::Pager` (`src/io/paging.rs`) deja fijos los bloques que caben y solo relee los demás, separados entre sí:
+
+- **`Pager::new(bloques, sitio)`** da `None` si todo cabe. Solo cuentan los tensores mapeados.
+- **`enter(i)`** antes de cada bloque: pide los dos siguientes que se leen y suelta el anterior. No espera ni cambia ningún valor.
+- **`io::Residents`** es para los modelos que en cada pasada usan solo unas partes, como los expertos: se quedan las más usadas, y las demás se piden con `ask` y se sueltan con `used`. Un uso pierde la mitad de su peso cuando cada parte lleva 64 de media. `resize` cambia el sitio según la memoria libre. Lleva la cuenta `io::Uses`, que sirve también para copias en una GPU: allí traer una parte cuesta, así que `change` solo cambia las que se usan claramente más, y cuando se le pide.
+- **Sin lectura alrededor** (`MADV_RANDOM`, solo en Unix) en esas partes: al tocar una página, el sistema traía también las de expertos que no se usan.
+- **Hay que soltarlos en el acto** (`MADV_DONTNEED` y `POSIX_FADV_DONTNEED` en Linux). Marcarlos solo como fríos llenaba la memoria, y entonces Linux deja de leer por adelantado y va página a página.
+- **Memoria libre:** en Linux cuenta también el límite de los `cgroup` (contenedores, servicios), versiones 1 y 2, con los archivos en caché como libres.
+- **Probado** en Linux con `cgroup` v1. La v2, con archivos de prueba. En Windows (`PrefetchVirtualMemory`, `VirtualUnlock`) compila y no se ha ejecutado; en macOS, ni compilado.
 - **`Recipe`:** `--dtype` se aplica a los tensores de dos o más ejes; los vectores (sesgos, normas) conservan su tipo. `--quant` se aplica a las matrices de las capas lineales, por nombre y forma: no toca embeddings ni normas. `PATRÓN=FORMATO` decide por nombre y manda sobre lo anterior. Un tensor que no llena los bloques del formato queda en el tipo de `--dtype`, o en `f16`.
 - **`weight` o `tensor`:** los formatos en bloques (MX, NVFP4, `NF4`, `FP4`, GPTQ, AWQ) solo multiplican, así que `Weights::tensor` los abre y `Weights::weight` los deja como están.
 - **Guardar:** `.gguf` admite los tipos de GGUF; `.safetensors`, los no cuantizados y los bloques que tienen nombre en Hugging Face; `.bpk`, los de Burn. Si el formato no admite un tipo da error antes de escribir. Guardar reúne todos los tensores en memoria.
 - **Cuantizar** corre en la CPU. `Weights::imatrix` o `--imatrix ARCHIVO` dan la [matriz de importancia](#matriz-de-importancia); un peso que no esté en ella se cuantiza sin importancias, o da error en los formatos que la exigen.
 - **Normalización de pesos** (`weight_norm` de PyTorch, habitual en redes de audio): `Weights::weight_norm` une `weight_g` y `weight_v`, o `parametrizations.weight.original0` y `original1`, en `weight`. Solo por filas (`dim=0`).
 - **Convoluciones y `--quant`:** la receta solo cuantiza matrices. Un programa que quiera cuantizar también sus núcleos los pone con los canales al final (`Remap::map`) y añade una regla con `Recipe::matrices`, como hace speak-rs.
-- **Adaptadores LoRA:** `Adapter::open` lee un directorio de PEFT o un GGUF de llama.cpp. `Weights::lora(&adaptador, fuerza)` lo funde al leer cada tensor: uno cuantizado se abre, se suma y se vuelve a cuantizar una sola vez, en su tipo o en el de la receta; en GPTQ y AWQ es un error. `Weights::lora_apart` lo deja junto al peso, que sirve con cualquier almacenamiento y permite cambiarlo o quitarlo (`Weight::without_lora`, `Weight::with_lora`) sin volver a leer el archivo. Los nombres tienen que ser los del modelo abierto: `Adapter::rename` los cambia.
+- **Adaptadores LoRA:** `Adapter::open` lee un directorio de PEFT o un GGUF de llama.cpp. `Weights::lora(&adaptador, fuerza)` lo funde al leer cada tensor: uno cuantizado se abre, se suma y se vuelve a cuantizar una sola vez, en su tipo o en el de la receta; en GPTQ y AWQ es un error. `Weights::lora_apart` lo deja junto al peso, que sirve con cualquier almacenamiento y permite cambiarlo o quitarlo (`Weight::without_lora`, `Weight::with_lora`) sin volver a leer el archivo. Con `LowRank::by_rows`, cada fila del producto lleva su fuerza, y así una sola pasada sirve a textos con adaptadores distintos. Los nombres tienen que ser los del modelo abierto: `Adapter::rename` los cambia.
 - **GGUF recientes:** `llama-quantize` b13548 escribe cuatro ejes en todos los tensores, con unos de relleno. Al leer se quitan si todos tienen cuatro y alguno es un vector.
 
 ## Archivos generados

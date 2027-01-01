@@ -108,6 +108,7 @@ Al terminar, cambiar el estado en `src/device.rs` de `Untested` a `Tested` y act
      - Núcleos con las instrucciones DSP de Arm para pesos de 8 bits.
 6. **Capas que faltan:** ver [COMPARATIVA.md](COMPARATIVA.md). La fase 2 está completa; de ONNX faltan las cadenas de texto, `ImageDecoder` y lo que exige 64 bits.
    - De `nn`, lo que queda sin camino rápido: la atención con máscara (relleno, ventana, `softcap`) siempre se compone, y `MultiHeadAttention` usa tres proyecciones separadas. Las capas recurrentes con otras activaciones o recorte no usan `lstm_cell`. No se ha medido la velocidad de las capas nuevas.
+   - `nn::LatentAttention`, `nn::Mamba2` y `Tensor::wkv7` no tienen kernel propio ni se han medido, y solo se han probado en CPU y en Vulkan por software. `wkv7` va posición a posición: una secuencia larga son muchos lanzamientos en una GPU. Ninguna toma máscara de relleno.
    - `SyncBatchNorm` sincroniza estadísticas y gradientes entre procesos y se ha contrastado en CPU, incluso con lotes desiguales y reanudación; faltan las pruebas en GPU y las segundas derivadas. Todos los procesos deben ejecutar forward y backward en el mismo orden. Para lotes desiguales hay que escalar la pérdida antes de backward; el reparto por tamaño de lote de `Group::reduce` después de backward no basta.
 7. **Velocidad de las operaciones de la fase 2** ([tiempos](COMPARATIVA.md#operaciones-de-la-fase-2-en-modelos-de-voz)). En CUDA van a la par de PyTorch. Queda, en CPU, GroupNorm (6 a 9 veces). De las FFT, las recurrentes, la atención y las pérdidas, frente al modo más rápido de PyTorch (medidas orientativas del 25-12-2026):
    - **Vulkan, filas cortas** (27-12-2026): una operación mínima con su lectura tarda 0,024 ms por wgpu en la RTX y 0,008 por CUDA; en la Radeon 880M, 0,041 y 0,008 por HIP. Con esos 16 y 33 µs de más, el tiempo de PyTorch no se alcanza en las filas que siguen aunque los kernels tarden lo mismo. En µs, forja / PyTorch / PyTorch más esa diferencia:
@@ -162,8 +163,10 @@ Al terminar, cambiar el estado en `src/device.rs` de `Untested` a `Tested` y act
    - **Generar en CUDA:** va entre 1,00 y 1,34 veces la velocidad de llama.cpp, de 0,5B a 8B y con 1, 4 o 16 textos a la vez ([tabla](https://github.com/AjRoAs/inferllm-rs/blob/main/docs/RESULTADOS.md#sin-servidor)). Falta medir modelos enteros en otros formatos además de `Q8_0` y `Q4_K_M`.
    - **Desde cuántas filas se abren los pesos:** un solo límite por API para todos los formatos y tamaños. Las NVIDIA con tensor cores ya no los abren en matrices grandes. En OpenCL solo se ha medido en la RTX.
    - **Varias secuencias a la vez (`nn::KvPool`, hecho):** el tope de puntuaciones (Gemma 2) se compone secuencia a secuencia. Los tramos de la caché no se encogen hasta que se vacía entera o hace falta sitio.
+   - **Caché en `Q8_0`:** falta probarla y medirla en una GPU real. No tiene los kernels que juntan un paso entero en un lanzamiento (`attend_step`) ni los de prompts con tensor cores: con ella, cada capa son más lanzamientos.
    - **WebGL:** no tiene ninguno de los núcleos nuevos, y la caché se copia entera en cada token.
    - **Ventana deslizante y tope de puntuaciones (Gemma 2 y 3):** `KvCache::attention_with` usa la composición de operaciones, no la atención en una pasada, cuando la ventana recorta o hay tope. La caché guarda todas las posiciones, también las que la ventana ya no alcanza.
+   - **Sumideros de atención (gpt-oss):** `nn::attention_with_sinks`, también en `KvCache` y `KvPool`, es siempre la composición de operaciones y copia la caché en cada paso. No hay un kernel que los tenga.
 12. **Paridad con Burn.** [PARIDAD-BURN.md](PARIDAD-BURN.md) lista cada función de Burn y su estado en forja-rs. Lo que falta, por grupos, en [PARIDAD-PENDIENTE.md](PARIDAD-PENDIENTE.md). Los huecos de una tarjeta: `python scripts/burn_parity.py --card ID`. Salieron del inventario y no estaban apuntados:
    - **`burn-forja`, el backend para programas de Burn** ([guía](MIGRAR-DE-BURN.md)):
      - Pasar a Burn 0.23 estable cuando salga. Hoy pide exactamente la 0.23.0-pre.4: la 0.22.1 no admite backends de fuera.
@@ -250,6 +253,7 @@ Detalle en su [README](../crates/forja-remote/README.es.md#lo-que-falta).
 - **Sin probar:** dos máquinas con una red de verdad, un servidor en Windows o macOS, y las NPU.
 - **Cifrado:** no lo hay; hace falta un túnel SSH, una VPN o un proxy con TLS.
 - **Medir en reposo**, y contra `burn-remote`.
+- **`Cluster`, `discover` y `group`:** probados en una máquina. Falta una red de verdad. `Flow::measure` no ve una transposición que la CPU de otra máquina deja para después. Un reparto entre procesos de un `Group` no sale de `Flow::best`, que reparte entre dispositivos de un programa.
 
 ## Carga de pesos: lo que no se lee
 

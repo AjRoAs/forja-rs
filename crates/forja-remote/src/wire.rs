@@ -3,7 +3,7 @@
 
 use forja::backend::{
     Accumulate, Aggregate, Attention, Bent, Binary, Cell, Conv, Convolution, Curve, Delta, Fold, MatMul, NormKind, Pair,
-    Pass, Recurrence, Reduce, Relation, Rotary, RowAttention, Scan, Sequence, Small, Sort, Statistic, Taps, Unary, View, Windows,
+    Pass, Recurrence, Reduce, Relation, Rotary, RowAttention, Scan, Selective, Sequence, Small, Sort, Statistic, Taps, Unary, View, Windows,
 };
 use forja::{DType, Error, Result};
 
@@ -227,6 +227,7 @@ structs! {
     Attention { batch, heads, kv_heads, tq, tk, room, d, causal, scale, dtype, half }
     Rotary { outer, time, d, dims, interleaved }
     Delta { heads, time, dk, dv }
+    Selective { batch, time, dim, n }
     RowAttention { heads, kv_heads, n, room, d, scale, dtype }
     Scan { ty, op, outer, n, inner, exclusive, reverse }
     Sort { ty, lines, n, first, count, descending }

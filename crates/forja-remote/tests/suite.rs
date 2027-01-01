@@ -62,6 +62,7 @@ suite! {
     recurrent "../../../tests/recurrent.rs"
     scan_sort "../../../tests/scan_sort.rs"
     signal "../../../tests/signal.rs"
+    ssm "../../../tests/ssm.rs"
     tensor_ops "../../../tests/tensor_ops.rs"
     torch_ops "../../../tests/torch_ops.rs"
     torch_parity "../../../tests/torch_parity.rs"
