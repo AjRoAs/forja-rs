@@ -510,7 +510,6 @@ fn damaged_safetensors_are_refused() {
     }
 }
 
-/// The metadata of a model stays, but not the type that most of its tensors had.
 #[test]
 fn a_header_may_start_like_a_pickle() {
     // The lengths that start with the same two bytes as the pickles of protocols 1 to 5.
@@ -524,6 +523,7 @@ fn a_header_may_start_like_a_pickle() {
     }
 }
 
+/// The metadata of a model stays, but not the type that most of its tensors had.
 #[test]
 fn a_converted_gguf_keeps_its_metadata() {
     let dir = Dir::new("metadata");
