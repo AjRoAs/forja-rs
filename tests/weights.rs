@@ -512,6 +512,19 @@ fn damaged_safetensors_are_refused() {
 
 /// The metadata of a model stays, but not the type that most of its tensors had.
 #[test]
+fn a_header_may_start_like_a_pickle() {
+    // The lengths that start with the same two bytes as the pickles of protocols 1 to 5.
+    for size in (1..=5u64).map(|v| v << 8 | 0x80) {
+        let json = br#"{"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+        let mut header = json.to_vec();
+        header.resize(size as usize, b' ');
+        let bytes = [&size.to_le_bytes()[..], &header, &1f32.to_le_bytes()].concat();
+        let w = Weights::from_bytes(bytes).unwrap();
+        assert_eq!(w.tensor("a").unwrap().to_vec(), [1.]);
+    }
+}
+
+#[test]
 fn a_converted_gguf_keeps_its_metadata() {
     let dir = Dir::new("metadata");
     let about: BTreeMap<String, Value> = [
