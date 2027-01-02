@@ -4,7 +4,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use forja::io::gguf::{self, Value};
-use forja::io::{self, Recipe, Remap, Storage, Weight, Weights, burnpack};
+use forja::io::{self, Cut, Recipe, Remap, Storage, Weight, Weights, burnpack};
 use forja::nn::{Checkpoint, Linear, Module, QuantLinear};
 use forja::{BlockFormat, BlockWeight, DType, Device, Rng, Setup, Status, Tensor};
 use std::collections::BTreeMap;
@@ -763,6 +763,61 @@ fn options_of_a_command_line() {
         ("--quant q", "\"q\""),
     ] {
         assert!(why(parse(line)).contains(part), "{line}");
+    }
+}
+
+/// Values worked out by hand: two layers in one matrix, a matrix as a convolution of 1x1 and one with its axes swapped.
+#[test]
+fn a_tensor_may_be_a_part_of_another() {
+    let cpu = Device::cpu();
+    let dir = Dir::new("cut");
+    let file = dir.at("model.safetensors");
+    let all = Tensor::from_vec((0..8).map(|v| v as f32).collect(), &[4, 2], &cpu);
+    let tensors: Tensors = [
+        ("both".into(), all.to_dtype(DType::F16)),
+        ("conv".into(), all.reshape(&[4, 2, 1, 1])),
+        ("other".into(), all.clone()),
+    ]
+    .into();
+    io::save(&file, &tensors).unwrap();
+    let parts = || {
+        [
+            ("q.weight", Cut::of("both").rows(0..2)),
+            ("k.weight", Cut::of("both").rows(2..4)),
+            ("out.weight", Cut::of("conv").matrix()),
+            ("turned.weight", Cut::of("both").rows(1..3).transposed()),
+            ("same.weight", Cut::of("both")),
+        ]
+        .map(|(n, c)| (n.to_string(), c))
+    };
+    for dev in devices() {
+        let w = Weights::open(&file).unwrap().to(&dev).cut(parts()).unwrap();
+        let w = w.remap(Remap::new().rename("^k", "key").unwrap()).unwrap();
+        let names: Vec<&str> = w.names().collect();
+        assert_eq!(names, ["key.weight", "out.weight", "q.weight", "same.weight", "turned.weight"]);
+        let wanted: [(&str, &[usize], &[f32]); 5] = [
+            ("q.weight", &[2, 2], &[0., 1., 2., 3.]),
+            ("key.weight", &[2, 2], &[4., 5., 6., 7.]),
+            ("out.weight", &[4, 2], &[0., 1., 2., 3., 4., 5., 6., 7.]),
+            ("turned.weight", &[2, 2], &[2., 4., 3., 5.]),
+            ("same.weight", &[4, 2], &[0., 1., 2., 3., 4., 5., 6., 7.]),
+        ];
+        for (name, shape, values) in wanted {
+            let (info, t) = (w.info(name).unwrap(), w.tensor(name).unwrap());
+            assert_eq!((&info.shape[..], t.shape()), (shape, shape), "{name}");
+            assert_eq!(info.stored, Some(t.dtype().into()), "{name}");
+            assert_eq!(t.to_dtype(DType::F32).to_vec(), values, "{name} on {}", dev.id());
+        }
+        let loaded = w.load().unwrap();
+        assert_eq!(loaded["turned.weight"].shape(), [2, 2]);
+    }
+    let why = |name: &str, cut: Cut| {
+        let w = Weights::open(&file).unwrap().cut([(name.to_string(), cut)]);
+        w.err().unwrap().to_string()
+    };
+    assert!(why("a", Cut::of("nobody")).contains("no tensor nobody"));
+    for cut in [Cut::of("both").rows(3..5), Cut::of("both").rows(2..2), Cut::of("conv").transposed()] {
+        assert!(why("a", cut).contains("not a part"));
     }
 }
 

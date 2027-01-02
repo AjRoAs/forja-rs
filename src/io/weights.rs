@@ -13,6 +13,7 @@ use crate::placement::Placement;
 use crate::{BlockFormat, BlockWeight, DType, Device, Error, Result, Tensor};
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -159,6 +160,73 @@ struct Origin {
     layer: Option<Checkpoint>,
     /// The norms and the directions that [`Weights::weight_norm`] joins, by their names in the files.
     norm: Option<[String; 2]>,
+    /// The tensor of the files that this is a part of.
+    cut: Option<Cut>,
+}
+
+/// A tensor made of another one: see [`Weights::cut`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Cut {
+    from: String,
+    rows: Option<Range<usize>>,
+    transposed: bool,
+    matrix: bool,
+}
+
+impl Cut {
+    /// The whole tensor `from`, by its name in the files.
+    pub fn of(from: impl Into<String>) -> Cut {
+        Cut { from: from.into(), ..Cut::default() }
+    }
+    /// Only these rows: those of the first axis.
+    pub fn rows(mut self, rows: Range<usize>) -> Cut {
+        self.rows = Some(rows);
+        self
+    }
+    /// The matrix with its axes swapped, after taking the rows.
+    pub fn transposed(mut self) -> Cut {
+        self.transposed = true;
+        self
+    }
+    /// A convolution with a kernel of one element as the matrix that it is, `[outputs, inputs]`. A matrix stays as it is.
+    pub fn matrix(mut self) -> Cut {
+        self.matrix = true;
+        self
+    }
+    fn is_whole(&self) -> bool {
+        self.rows.is_none() && !self.transposed && !self.matrix
+    }
+
+    /// The shape of the part, from that of the tensor.
+    fn shape(&self, all: &[usize]) -> Option<Vec<usize>> {
+        let mut shape = all.to_vec();
+        if let Some(rows) = &self.rows {
+            if rows.is_empty() || rows.end > *shape.first()? {
+                return None;
+            }
+            shape[0] = rows.len();
+        }
+        if self.matrix {
+            if shape.len() < 2 || shape[2..].iter().any(|n| *n != 1) {
+                return None;
+            }
+            shape.truncate(2);
+        }
+        if self.transposed {
+            let [a, b] = shape[..] else { return None };
+            shape = vec![b, a];
+        }
+        Some(shape)
+    }
+    fn take(&self, mut t: Tensor) -> Tensor {
+        if let Some(rows) = &self.rows {
+            t = t.narrow(0, rows.start, rows.len());
+        }
+        if self.matrix {
+            t = t.reshape(&[t.shape()[0], t.shape()[1]]);
+        }
+        if self.transposed { t.transpose(0, 1) } else { t }
+    }
 }
 
 /// What adapters change of a weight.
@@ -303,6 +371,7 @@ impl Weights {
                         file,
                         layer: None,
                         norm: None,
+                        cut: None,
                     },
                 );
             }
@@ -315,6 +384,7 @@ impl Weights {
                     file,
                     layer,
                     norm: None,
+                    cut: None,
                 },
             );
         }
@@ -376,6 +446,36 @@ impl Weights {
     pub fn remap(mut self, remap: Remap) -> Result<Weights> {
         (self.names, _) = remap.plan(self.origins.keys().cloned().collect())?;
         self.remap = remap;
+        Ok(self)
+    }
+
+    /// Puts these in the place of the tensors of the files, each one all or a part of one of them: for checkpoints that
+    /// keep several layers in one matrix, or other layers than those of the model. What comes after, as
+    /// [`Weights::lora`], [`Weights::remap`] and the recipe, sees only them. Those of the files without a name here are
+    /// left out.
+    ///
+    /// An error if one is not there, is in blocks or has another shape. It goes before any other change.
+    pub fn cut(mut self, parts: impl IntoIterator<Item = (String, Cut)>) -> Result<Weights> {
+        if !self.changes.is_empty() {
+            return Err(bad("cut the tensors before adding an adapter".into()));
+        }
+        let mut origins = BTreeMap::new();
+        for (name, cut) in parts {
+            let origin = self.origins.get(&cut.from).ok_or_else(|| bad(format!("no tensor {}", cut.from)))?;
+            if origin.layer.is_some() || origin.norm.is_some() || origin.cut.is_some() {
+                return Err(bad(format!("{}: it cannot be cut", cut.from)));
+            }
+            let all = self.files[origin.file].shape(&cut.from).unwrap_or_default();
+            if cut.shape(all).is_none() {
+                return Err(bad(format!("{name}: it is not a part of {} {all:?}", cut.from)));
+            }
+            let part = Origin { cut: Some(cut), ..origin.clone() };
+            if origins.insert(name.clone(), part).is_some() {
+                return Err(bad(format!("{name} is twice")));
+            }
+        }
+        self.origins = origins;
+        (self.names, _) = self.remap.plan(self.origins.keys().cloned().collect())?;
         Ok(self)
     }
 
@@ -569,6 +669,10 @@ impl Weights {
                     let shape = self.files.iter().find_map(|f| f.shape(v))?;
                     (shape.to_vec(), Some(Storage::Plain(DType::F32)))
                 }
+                None if let Some(cut) = &origin.cut => {
+                    let f = &self.files[origin.file];
+                    (cut.shape(f.shape(&cut.from)?)?, f.dtype(&cut.from).map(Storage::Plain))
+                }
                 None => {
                     let f = &self.files[origin.file];
                     (f.shape(old)?.to_vec(), f.dtype(old).map(Storage::Plain))
@@ -664,6 +768,9 @@ impl Weights {
         let cpu = Device::cpu();
         Ok(match (origin.layer, &origin.norm) {
             (None, Some(halves)) => Weight::Tensor(self.join_norm(halves)?),
+            (None, None) if let Some(cut) = &origin.cut => {
+                Weight::Tensor(cut.take(self.files[origin.file].tensor(&cut.from, &cpu)?))
+            }
             (None, None) => Weight::Tensor(self.files[origin.file].tensor(old, &cpu)?),
             (Some(checkpoint), _) => {
                 let layer = QuantLinear::load(&self.pieces(old)?, prefix(old), checkpoint, &cpu)?;
@@ -709,6 +816,11 @@ impl Weights {
         if self.changes.contains_key(old) || origin.layer.is_some() || origin.norm.is_some() || self.remap.changes(name) || device.members().is_some() {
             return None;
         }
+        let old = match &origin.cut {
+            Some(cut) if cut.is_whole() => &cut.from,
+            Some(_) => return None,
+            None => old,
+        };
         let file = &self.files[origin.file];
         let stored = Storage::Plain(file.dtype(old)?);
         let same = self.recipe.target(name, file.shape(old)?, stored).is_none_or(|to| to == stored);

@@ -9,3 +9,6 @@
 *.gguf
 !tests/data/*.gguf
 __pycache__/
+# Small ones, made by scripts/gen_lora_fixtures.py.
+!tests/data/lora/**/*.safetensors
+!tests/data/lora/*.gguf

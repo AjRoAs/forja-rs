@@ -41,8 +41,8 @@
   },
   "revision": null,
   "target_modules": [
-    "head",
     "up",
+    "head",
     "down"
   ],
   "target_parameters": null,

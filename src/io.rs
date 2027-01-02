@@ -57,7 +57,7 @@ pub use source::MAX_TENSOR_SIZE;
 #[cfg(feature = "std")]
 pub use store::{Remap, Report, TensorSource};
 #[cfg(feature = "std")]
-pub use weights::{Info, Weights};
+pub use weights::{Cut, Info, Weights};
 
 use std::prelude::v1::*;
 use crate::nn::Param;
