@@ -546,7 +546,7 @@ unsafe fn dots_256<const NEW: bool, const R: usize>(dtype: DType, w: *const u8, 
         let mut total = [_mm512_setzero_ps(); R];
         for g in 0..groups {
             let b = w.add(g * size);
-            if !NEW && R == 1 {
+            if NEW || R == 1 {
                 for at in (0..size).step_by(64) {
                     _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(AHEAD + at).cast());
                 }
@@ -662,9 +662,10 @@ unsafe fn dots_32<const NEW: bool, const R: usize>(dtype: DType, w: *const u8, j
             unsafe {
                 let mask = (0xffu32 >> (8 - count)) as u8;
                 let block = |j: usize| w.add((g + j.min(count - 1)) * size);
-                if !NEW && R == 1 {
-                    // One row of activations goes through the weights as fast as they arrive, and by itself the
-                    // processor asks for the next ones too late. Past the end it does nothing.
+                if NEW || R == 1 {
+                    // Few rows of activations go through the weights as fast as they arrive, and by itself the
+                    // processor asks for the next ones too late. Past the end it does nothing. Four rows were
+                    // only measured with the new instructions.
                     for at in (0..8 * size).step_by(64) {
                         _mm_prefetch::<_MM_HINT_T0>(block(0).wrapping_add(AHEAD + at).cast());
                     }
