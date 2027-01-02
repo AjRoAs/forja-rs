@@ -3,7 +3,7 @@
 
 use forja::backend::cache;
 use forja::nn::{Linear, Module, ModuleExt, TransformerConfig, TransformerEncoder};
-use forja::profile::{self, Phase, Profile, Report};
+use forja::profile::{self, Peaks, Phase, Profile, Report};
 use forja::{Device, DeviceKind, Error, Rng, Status, Tensor, attempt};
 use std::collections::BTreeMap;
 use std::process::Command;
@@ -57,6 +57,17 @@ fn check_sums(r: &Report, id: &str) {
         r.wall
     );
     assert!(r.busy > 0.0, "{id}: no kernel was timed");
+}
+
+/// Work that nobody holds is never computed, and a clock around it sees no time at all.
+#[test]
+fn peaks_are_of_work_that_was_done() {
+    let _alone = alone();
+    for (id, dev) in devices() {
+        let p = Peaks::measure(&dev).unwrap();
+        // The fastest memory of a card in 2026 gives a few 1e12 B/s.
+        assert!(p.bandwidth > 0.0 && p.bandwidth < 1e13, "{id}: {p}");
+    }
 }
 
 /// One kernel on the device for each random tensor, and none for sending numbers of the host.
