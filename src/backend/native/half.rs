@@ -114,6 +114,9 @@ fn own_is_faster(c: &Convolution, pass: Pass, ty: DType, tf32: bool) -> bool {
     }
 }
 
+/// The scores of attention that are in memory at once: 1 GiB. Those of some frames of a video take tens of them.
+const SCORES: usize = 1 << 28;
+
 impl Native {
     fn library_product(&self, blas: &dyn Products, types: Types, [a, b, c]: [Dense; 3], sizes: [usize; 4]) {
         let launch = || {
@@ -402,12 +405,44 @@ impl Native {
         let q = stored(q, DType::F32, all * m * d);
         let [k, v] = [k, v].map(|b| stored(b, a.dtype, all * room * d));
         let kept = |b: &Buf, flip| dense(raw(b), room, d, flip);
+        if all * m * tk > SCORES {
+            return Some(self.half_attention_by_parts(units, types, [&q, &k, &v], a));
+        }
         let matrices = [dense(raw(&q), m, d, false), kept(&k, true)];
         let scores = self.half_product(units, types, matrices, [all, m, d, tk]);
         self.softmax_scores(&scores, a);
         let scores = stored(&scores, DType::F32, all * m * tk);
         let matrices = [dense(raw(&scores), m, tk, false), kept(&v, false)];
         Some(self.half_product(units, types, matrices, [all, m, tk, d]))
+    }
+
+    /// The same for more scores than [`SCORES`]: some heads at a time, or some queries of one. All are in the type of the
+    /// products already.
+    fn half_attention_by_parts(&self, units: Units, types: Types, [q, k, v]: [&Buf; 3], a: &Attention) -> Buf {
+        let &Attention { batch, heads, kv_heads, tq, tk, room, d, causal, .. } = a;
+        let (all, m) = (batch * kv_heads, heads / kv_heads * tq);
+        let together = (SCORES / (m * tk)).clamp(1, all);
+        // What a query of a causal one sees depends on its place in the head.
+        let rows = if causal { m } else { (SCORES / tk).clamp(1, m) };
+        let out = self.alloc(all * m * d);
+        for z in (0..all).step_by(together) {
+            for first in (0..m).step_by(rows) {
+                let (n, count) = (together.min(all - z), rows.min(m - first));
+                let lines = |mem: u64| Dense { mem, at: (z * m + first) * d, row: d, batch: m * d, flip: false };
+                let kept = |b: &Buf, flip| Dense { at: z * room * d, ..dense(raw(b), room, d, flip) };
+                let scores = self.half_product(units, types, [lines(raw(q)), kept(k, true)], [n, count, d, tk]);
+                let part = if causal {
+                    Attention { batch: 1, heads: n * (heads / kv_heads), kv_heads: n, ..*a }
+                } else {
+                    Attention { batch: 1, heads: n, kv_heads: n, tq: count, ..*a }
+                };
+                self.softmax_scores(&scores, &part);
+                let scores = self.cast(&scores, DType::F32, types.of, n * count * tk);
+                let matrices = [dense(raw(&scores), count, tk, false), kept(v, false), lines(out.mem)];
+                self.product_into(units, types, matrices, [n, count, tk, d]);
+            }
+        }
+        Arc::new(out)
     }
 }
 

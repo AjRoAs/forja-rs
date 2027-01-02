@@ -103,6 +103,26 @@ fn attention_with_scores_that_do_not_fit() {
     }
 }
 
+/// The same in half precision, where whole heads go together, and where a single head is too large: 2 and 1.6 GiB of them.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn half_attention_with_scores_that_do_not_fit() {
+    let (mut rng, cpu) = (Rng::new(4), Device::cpu());
+    for (shape, causal) in [([4, 8, 4096, 40], false), ([4, 8, 4096, 40], true), ([1, 1, 20480, 40], false)] {
+        let [q, k, v] = [0, 1, 2].map(|_| Tensor::randn(&shape, &mut rng, &cpu));
+        let on = |dev: &Device| {
+            let [q, k, v] = [&q, &k, &v].map(|t| t.to_device(dev));
+            no_grad(|| attention(&q, &k, &v, None, causal, None)).to_vec()
+        };
+        let want = on(&cpu);
+        for dev in devices().into_iter().filter(|d| *d != cpu) {
+            let got = forja::autocast(DType::F16, || on(&dev));
+            let far = want.iter().zip(got).map(|(a, b)| (a - b).abs()).fold(0., |a: f32, b| if b > a || b.is_nan() { b } else { a });
+            assert!(far < 1e-2, "{} {shape:?} {causal}: {far}", dev.name());
+        }
+    }
+}
+
 #[test]
 fn attention_matches_plain_loops() {
     let base = Case {
