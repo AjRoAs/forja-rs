@@ -25,6 +25,10 @@ Ninguno conocido por corregir en forja-rs. Quedan límites de otros programas, d
 - [El driver de NVIDIA al abrir y cerrar dispositivos](BACKENDS.md#vulkan-abrir-dispositivos-con-el-driver-de-nvidia).
 - [El redondeo de llvmpipe](BACKENDS.md#vulkan-por-software-llvmpipe), con 4 tests en rojo.
 - [Firefox con una tarjeta de NVIDIA](BACKENDS.md#webgpu-en-firefox-con-una-tarjeta-de-nvidia).
+- **Tests en rojo en la RTX 5060 Ti**, sin efecto conocido en los productos (2-1-2027, `main` en `7c89f9c`):
+  - `cache_memory` en CUDA falla siempre: una capa de 1 MiB pide 3 014 657 bytes libres para entrar, y el test admite menos de 2 MiB.
+  - `nn_layers::recurrent_layers_take_adapters` en CUDA y OpenCL: un gradiente se aparta 1,2e-4, y se admite 1,15e-4.
+  - `placement::some_weights_stay_apart_on_the_cpu` en CUDA falla a veces (9 de 40), y 0 de 20 con `--test-threads=1`: los otros tests mueven la memoria que él limita.
 - **Sin explicar:** la Radeon se perdió una vez (`ring gfx_0.0.0 timeout`) en `a_program_shares_its_wgpu_device`, el 25-12-2026. No se ha intentado repetir, porque reinicia la tarjeta para todos.
 
 ## 2. Decisiones de Alberto
