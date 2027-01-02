@@ -275,7 +275,8 @@ impl Native {
         let group = self.0.driver.group();
         let items = to[0].div_ceil(4) * to[1];
         let parts = items.div_ceil(group);
-        let sets = c.n * if c.groups > 1 { c.groups } else { c.out / 8 };
+        // That of the first layer reads a set for each eight outputs, and the others one for each group.
+        let sets = c.n * if kernel == "conv_rgb" { c.out / 8 } else { c.groups };
         // Work groups of small images are mostly empty, which a discrete GPU pays for.
         let full = 2 * items >= parts * group && sets * parts >= STRIP_GROUPS;
         if !self.0.driver.slow_memory() && !full {

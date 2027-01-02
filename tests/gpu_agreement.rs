@@ -1389,3 +1389,34 @@ fn gradients_of_samples_agree_with_a_loop() {
         }
     }
 }
+
+/// As many channels in as out, without groups: the kernels of strips wrote a second image after the result with 16 of
+/// them, and nothing with 4 where the GPU shares the memory of the host.
+#[test]
+fn convolutions_of_few_channels_stay_in_their_place() {
+    let (mut rng, cpu) = (Rng::new(11), Device::cpu());
+    for dev in devices() {
+        for (c, n, h, w) in [(4, 1, 100, 100), (4, 2, 7, 9), (8, 1, 100, 100), (16, 1, 626, 16), (16, 1, 100, 100), (16, 2, 64, 96)] {
+            let x = Tensor::randn(&[n, c, h, w], &mut rng, &cpu);
+            let k = Tensor::randn(&[c, c, 3, 3], &mut rng, &cpu);
+            let run = |dev: &Device| {
+                let (x, k) = (x.to_device(dev).requires_grad(), k.to_device(dev));
+                let y = x.conv2d(&k, 1, 1);
+                let g = (&y * &y).sum().backward().get(&x).unwrap().to_vec();
+                [y.to_vec(), g]
+            };
+            // What is next to the result in memory.
+            let near: Vec<Tensor> = (0..24).map(|i| Tensor::full(i as f32, &[n * c * h * w], &dev)).collect();
+            near.iter().for_each(|t| drop(t.to_vec()));
+            let near: Vec<Tensor> = near.into_iter().enumerate().filter(|(i, _)| i % 2 == 0).map(|(_, t)| t).collect();
+            for (got, want) in run(&dev).iter().zip(run(&cpu)) {
+                let most = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let far = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, |m, v| if v > m || v.is_nan() { v } else { m });
+                assert!(far <= 1e-5 * most, "{} {c} channels, {n}x{h}x{w}: {far} of {most}", dev.name());
+            }
+            for (i, t) in near.iter().enumerate() {
+                assert!(t.to_vec().iter().all(|v| *v == 2. * i as f32), "{} {c} channels, {n}x{h}x{w}: wrote outside", dev.name());
+            }
+        }
+    }
+}

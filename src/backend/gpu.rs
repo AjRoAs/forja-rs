@@ -93,6 +93,8 @@ const STAGING_BYTES: u64 = 16 << 20;
 const UPLOAD_BYTES: u64 = 32 << 20;
 /// Queries per head from which attention goes through matrix products.
 const MANY_QUERIES: usize = 32;
+/// The scores of attention that are worked out at once when all of them do not fit in a buffer.
+const SCORES: usize = 1 << 26;
 const WEB: bool = cfg!(target_arch = "wasm32");
 /// Kernels timed before their times are read, which waits for the GPU.
 const PENDING: usize = 1 << 14;
@@ -1274,6 +1276,24 @@ impl Gpu {
         let len = sizes.iter().product();
         let key = format!("gather_tiles_{}", rest.len());
         Some(self.run(&key, source, &[raw(a)], params, len, size.map(|g| g as u32)))
+    }
+
+    /// [`Gpu::attention_products`], some queries of each head at a time if the scores are too many for a buffer.
+    fn attention_by_parts(&self, q: &Buf, k: &Buf, v: &Buf, a: &Attention) -> Buf {
+        let &Attention { batch, heads, tq, tk, d, causal, .. } = a;
+        // What a query sees of a causal one depends on how many there are.
+        if causal || (batch * heads * tq * tk) as u64 * 4 <= self.max_bytes {
+            return self.attention_products(q, k, v, a);
+        }
+        let rows = (SCORES / (batch * heads * tk)).max(1);
+        let mut out: Buf = Arc::new(self.alloc(batch * heads * tq * d));
+        for first in (0..tq).step_by(rows) {
+            let n = rows.min(tq - first);
+            let view = View { offset: first * d, sizes: vec![batch * heads, n, d], strides: vec![tq * d, d, 1] };
+            let part = self.attention_products(&self.gather(q, &view), k, v, &Attention { tq: n, ..*a });
+            assert!(self.write(&mut out, &part, &view), "nobody else has it");
+        }
+        out
     }
 
     /// Attention as two products with a softmax between them. The queries that share a key head

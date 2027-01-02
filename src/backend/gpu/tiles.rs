@@ -211,6 +211,6 @@ impl Gpu {
     pub(super) fn attention_many(&self, q: &Buf, k: &Buf, v: &Buf, a: &Attention) -> Buf {
         let tiles = (a.dtype == DType::F32).then(|| sequences::tiles(a, 0, [0; 4])).flatten();
         let tiled = tiles.and_then(|p| self.attention_tiles(&[q, k, v], &p, a.batch * a.heads * a.tq * a.d));
-        tiled.unwrap_or_else(|| self.attention_products(q, k, v, a))
+        tiled.unwrap_or_else(|| self.attention_by_parts(q, k, v, a))
     }
 }

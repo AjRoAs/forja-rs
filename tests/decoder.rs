@@ -86,6 +86,23 @@ fn reference(q: &[f32], k: &[f32], v: &[f32], c: Case) -> Vec<f32> {
     out
 }
 
+/// That of a picture of 1024 pixels in Stable Diffusion: the scores take 5 GiB, more than a buffer of many GPUs.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn attention_with_scores_that_do_not_fit() {
+    let (mut rng, cpu) = (Rng::new(3), Device::cpu());
+    let [q, k, v] = [0, 1, 2].map(|_| Tensor::randn(&[1, 5, 16384, 8], &mut rng, &cpu));
+    let on = |dev: &Device| {
+        let [q, k, v] = [&q, &k, &v].map(|t| t.to_device(dev));
+        no_grad(|| attention(&q, &k, &v, None, false, None)).to_vec()
+    };
+    let want = on(&cpu);
+    for dev in devices() {
+        let far = want.iter().zip(on(&dev)).map(|(a, b)| (a - b).abs()).fold(0., |a: f32, b| if b > a || b.is_nan() { b } else { a });
+        assert!(far < 1e-4, "{}: {far}", dev.name());
+    }
+}
+
 #[test]
 fn attention_matches_plain_loops() {
     let base = Case {
