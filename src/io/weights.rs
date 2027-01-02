@@ -171,6 +171,9 @@ pub struct Cut {
     rows: Option<Range<usize>>,
     transposed: bool,
     matrix: bool,
+    swapped: bool,
+    shaped: Option<Vec<usize>>,
+    times: Option<String>,
 }
 
 impl Cut {
@@ -193,8 +196,28 @@ impl Cut {
         self.matrix = true;
         self
     }
+    /// With the second half of its rows before the first.
+    pub fn swapped(mut self) -> Cut {
+        self.swapped = true;
+        self
+    }
+    /// The same elements in another shape, after everything else.
+    pub fn shaped(mut self, shape: &[usize]) -> Cut {
+        self.shaped = Some(shape.to_vec());
+        self
+    }
+    /// Multiplied by the tensor `scale` of the files, of one element or one for each row, in `F32`: what the
+    /// `F8E4M3FN` of ComfyUI needs.
+    pub fn times(mut self, scale: impl Into<String>) -> Cut {
+        self.times = Some(scale.into());
+        self
+    }
     fn is_whole(&self) -> bool {
-        self.rows.is_none() && !self.transposed && !self.matrix
+        *self == Cut::of(&self.from[..])
+    }
+    /// The type of the part, from that of the tensor.
+    fn dtype(&self, own: DType) -> DType {
+        if self.times.is_some() { DType::F32 } else { own }
     }
 
     /// The shape of the part, from that of the tensor.
@@ -216,16 +239,39 @@ impl Cut {
             let [a, b] = shape[..] else { return None };
             shape = vec![b, a];
         }
+        if self.swapped && !shape.first()?.is_multiple_of(2) {
+            return None;
+        }
+        if let Some(new) = &self.shaped {
+            if new.iter().product::<usize>() != shape.iter().product::<usize>() {
+                return None;
+            }
+            shape.clone_from(new);
+        }
         Some(shape)
     }
-    fn take(&self, mut t: Tensor) -> Tensor {
+    fn take(&self, mut t: Tensor, scale: Option<Tensor>) -> Tensor {
+        if let Some(scale) = scale {
+            let mut each = vec![1; t.shape().len()];
+            if scale.len() > 1 {
+                each[0] = scale.len();
+            }
+            t = t.to_dtype(DType::F32) * scale.to_dtype(DType::F32).reshape(&each);
+        }
         if let Some(rows) = &self.rows {
             t = t.narrow(0, rows.start, rows.len());
         }
         if self.matrix {
             t = t.reshape(&[t.shape()[0], t.shape()[1]]);
         }
-        if self.transposed { t.transpose(0, 1) } else { t }
+        if self.transposed {
+            t = t.transpose(0, 1);
+        }
+        if self.swapped {
+            let half = t.shape()[0] / 2;
+            t = Tensor::cat(&[&t.narrow(0, half, half), &t.narrow(0, 0, half)], 0);
+        }
+        if let Some(shape) = &self.shaped { t.reshape(shape) } else { t }
     }
 }
 
@@ -469,6 +515,12 @@ impl Weights {
             if cut.shape(all).is_none() {
                 return Err(bad(format!("{name}: it is not a part of {} {all:?}", cut.from)));
             }
+            if let Some(scale) = &cut.times {
+                let size = self.origins.get(scale).and_then(|o| self.files[o.file].shape(scale)).map(|s| s.iter().product::<usize>());
+                if size.is_none_or(|n| n != 1 && Some(&n) != all.first()) {
+                    return Err(bad(format!("{name}: {scale} is not its scale")));
+                }
+            }
             let part = Origin { cut: Some(cut), ..origin.clone() };
             if origins.insert(name.clone(), part).is_some() {
                 return Err(bad(format!("{name} is twice")));
@@ -671,7 +723,7 @@ impl Weights {
                 }
                 None if let Some(cut) = &origin.cut => {
                     let f = &self.files[origin.file];
-                    (cut.shape(f.shape(&cut.from)?)?, f.dtype(&cut.from).map(Storage::Plain))
+                    (cut.shape(f.shape(&cut.from)?)?, f.dtype(&cut.from).map(|d| Storage::Plain(cut.dtype(d))))
                 }
                 None => {
                     let f = &self.files[origin.file];
@@ -769,7 +821,8 @@ impl Weights {
         Ok(match (origin.layer, &origin.norm) {
             (None, Some(halves)) => Weight::Tensor(self.join_norm(halves)?),
             (None, None) if let Some(cut) = &origin.cut => {
-                Weight::Tensor(cut.take(self.files[origin.file].tensor(&cut.from, &cpu)?))
+                let scale = cut.times.as_ref().map(|s| self.files.iter().find(|f| f.shape(s).is_some()).expect("seen in `cut`").tensor(s, &cpu));
+                Weight::Tensor(cut.take(self.files[origin.file].tensor(&cut.from, &cpu)?, scale.transpose()?))
             }
             (None, None) => Weight::Tensor(self.files[origin.file].tensor(old, &cpu)?),
             (Some(checkpoint), _) => {

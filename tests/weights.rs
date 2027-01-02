@@ -811,12 +811,45 @@ fn a_tensor_may_be_a_part_of_another() {
         let loaded = w.load().unwrap();
         assert_eq!(loaded["turned.weight"].shape(), [2, 2]);
     }
+    // As ComfyUI keeps them: in 8 bits, with a scale for the whole or for each row.
+    let small = dir.at("small.safetensors");
+    let tensors: Tensors = [
+        ("m".into(), all.to_dtype(DType::F8E4M3FN)),
+        ("one".into(), Tensor::from_vec(vec![0.5], &[], &cpu)),
+        ("each".into(), Tensor::from_vec(vec![1., 2., 3., 4.], &[4, 1], &cpu)),
+        ("odd".into(), Tensor::from_vec(vec![1., 2., 3.], &[3], &cpu)),
+    ]
+    .into();
+    io::save(&small, &tensors).unwrap();
+    for dev in devices() {
+        let parts = [
+            ("half", Cut::of("m").times("one").rows(2..4)),
+            ("rows", Cut::of("m").times("each")),
+            ("swapped", Cut::of("m").swapped()),
+            ("shaped", Cut::of("m").rows(0..2).shaped(&[4, 1])),
+        ];
+        let w = Weights::open(&small).unwrap().to(&dev).cut(parts.map(|(n, c)| (n.to_string(), c))).unwrap();
+        let wanted: [(&str, DType, &[usize], &[f32]); 4] = [
+            ("half", DType::F32, &[2, 2], &[2., 2.5, 3., 3.5]),
+            ("rows", DType::F32, &[4, 2], &[0., 1., 4., 6., 12., 15., 24., 28.]),
+            ("swapped", DType::F8E4M3FN, &[4, 2], &[4., 5., 6., 7., 0., 1., 2., 3.]),
+            ("shaped", DType::F8E4M3FN, &[4, 1], &[0., 1., 2., 3.]),
+        ];
+        for (name, dtype, shape, values) in wanted {
+            let (info, t) = (w.info(name).unwrap(), w.tensor(name).unwrap());
+            assert_eq!((&info.shape[..], info.stored), (shape, Some(dtype.into())), "{name}");
+            assert_eq!((t.shape(), t.dtype()), (shape, dtype), "{name}");
+            assert_eq!(t.to_dtype(DType::F32).to_vec(), values, "{name} on {}", dev.id());
+        }
+    }
+    let odd = Weights::open(&small).unwrap().cut([("a".to_string(), Cut::of("m").times("odd"))]);
+    assert!(odd.err().unwrap().to_string().contains("odd is not its scale"));
     let why = |name: &str, cut: Cut| {
         let w = Weights::open(&file).unwrap().cut([(name.to_string(), cut)]);
         w.err().unwrap().to_string()
     };
     assert!(why("a", Cut::of("nobody")).contains("no tensor nobody"));
-    for cut in [Cut::of("both").rows(3..5), Cut::of("both").rows(2..2), Cut::of("conv").transposed()] {
+    for cut in [Cut::of("both").rows(3..5), Cut::of("both").rows(2..2), Cut::of("conv").transposed(), Cut::of("both").rows(0..3).swapped(), Cut::of("both").shaped(&[3])] {
         assert!(why("a", cut).contains("not a part"));
     }
 }
