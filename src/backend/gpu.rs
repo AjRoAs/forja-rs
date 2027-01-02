@@ -401,7 +401,17 @@ fn instance() -> wgpu::Instance {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn adapters() -> Vec<wgpu::Adapter> {
-    pollster::block_on(instance().enumerate_adapters(wgpu::Backends::PRIMARY))
+    let mut out = pollster::block_on(instance().enumerate_adapters(wgpu::Backends::PRIMARY));
+    // Windows gives the cards in another order once a program has loaded CUDA or OpenCL, and an id has to be the same
+    // card before and after. Not every driver tells its PCI address: those that do not are last.
+    if cfg!(windows) {
+        out.sort_by_cached_key(|a| {
+            let a = a.get_info();
+            let pci = crate::hardware::pci_address(&a.device_pci_bus_id);
+            (a.backend != wgpu::Backend::Vulkan, pci.is_none(), pci, a.name)
+        });
+    }
+    out
 }
 
 /// The one adapter a browser offers, if any.
